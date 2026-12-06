@@ -1,0 +1,9 @@
+.env
+/target/
+/dist/
+/node_modules/
+/src-tauri/target/
+/data/
+*.pyc
+__pycache__/
+.vscode/
