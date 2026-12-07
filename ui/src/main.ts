@@ -1,5 +1,5 @@
 import "./styles.css";
-import { invoke } from "@tauri-apps/api/core";
+import { invoke as tauriInvoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
 type Conversation = {
@@ -147,6 +147,11 @@ type MonitoringSnapshot = {
   }>;
 };
 
+type ApplicationLogView = {
+  path: string;
+  content: string;
+};
+
 let selectedConversation: Conversation | null = null;
 let voiceListening = false;
 let wakePromptTimer: number | undefined;
@@ -155,6 +160,9 @@ let permissionQueue: PermissionRequest[] = [];
 let activePermissionRequest: PermissionRequest | null = null;
 let permissionDecisionPending = false;
 let monitorTimer: number | undefined;
+let monitorRefreshPending = false;
+let conversationSearchTimer: number | undefined;
+const listenerRegistrations: Promise<unknown>[] = [];
 
 document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
   <aside class="sidebar" id="sidebar">
@@ -271,6 +279,7 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
         </div>
         <button class="secondary-button" id="refresh-monitor">Atualizar</button>
       </div>
+      <div class="skill-error" id="monitor-error" role="alert" hidden></div>
       <div class="monitor-grid">
         <section class="monitor-panel">
           <h2>Tarefas do agente</h2>
@@ -344,6 +353,21 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
         <button class="secondary-button" id="reload-devices">Atualizar dispositivos de entrada</button>
       </div>
       <div class="audio-devices" id="audio-devices"></div>
+      <section class="security-section" aria-labelledby="diagnostics-title">
+        <div class="security-heading">
+          <div>
+            <p class="eyebrow">Diagnóstico local</p>
+            <h2 id="diagnostics-title">Logs do aplicativo</h2>
+          </div>
+          <div class="settings-actions">
+            <button class="secondary-button" id="refresh-logs">Atualizar logs</button>
+            <button class="secondary-button" id="open-log-folder">Abrir pasta</button>
+          </div>
+        </div>
+        <p class="security-description" id="log-path">Os logs ficam armazenados localmente.</p>
+        <textarea class="log-viewer" id="log-viewer" readonly aria-label="Conteúdo dos logs" placeholder="Nenhum registro disponível."></textarea>
+        <div class="skill-error" id="logs-error" role="alert" hidden></div>
+      </section>
       <section class="security-section" aria-labelledby="memory-title">
         <div class="security-heading">
           <div>
@@ -445,6 +469,54 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
     </div>
   </main>
 `;
+
+if (window.innerWidth <= 740) {
+  document.querySelector("#sidebar")!.classList.add("collapsed");
+}
+
+function logFrontend(level: "INFO" | "WARN" | "ERROR" | "DEBUG", context: string, reason: unknown) {
+  const message = reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason);
+  void tauriInvoke("log_frontend_event", { level, context, message }).catch((loggingError) => {
+    console.error("Could not write Jarvis diagnostic log", loggingError);
+  });
+}
+
+function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
+  return tauriInvoke<T>(command, args).catch((reason) => {
+    if (command !== "log_frontend_event") {
+      logFrontend("ERROR", `command.${command}`, reason);
+    }
+    throw reason;
+  });
+}
+
+function registerListener<T>(
+  eventName: string,
+  handler: (payload: T) => void | Promise<void>
+) {
+  const registration = listen<T>(eventName, (event) => {
+    Promise.resolve(handler(event.payload)).catch((reason) => {
+      logFrontend("ERROR", `event.${eventName}`, reason);
+      showChatError(`Falha ao processar um evento do aplicativo (${eventName}). Consulte os logs.`);
+    });
+  }).catch((reason) => {
+    logFrontend("ERROR", `event.${eventName}.register`, reason);
+    showChatError(`Não foi possível inicializar um recurso do aplicativo (${eventName}).`);
+  });
+  listenerRegistrations.push(registration);
+}
+
+window.addEventListener("error", (event) => {
+  logFrontend("ERROR", "frontend.unhandled_error", event.error ?? event.message);
+  showChatError("Ocorreu um erro na interface. Os detalhes técnicos foram registrados nos logs.");
+});
+
+window.addEventListener("unhandledrejection", (event) => {
+  logFrontend("ERROR", "frontend.unhandled_rejection", event.reason);
+  showChatError("Uma operação não foi concluída. Os detalhes técnicos foram registrados nos logs.");
+});
+
+logFrontend("INFO", "frontend.bootstrap", "Frontend modules loaded");
 
 async function refreshConversations(search = "") {
   const conversations = await invoke<Conversation[]>("list_conversations");
@@ -551,10 +623,24 @@ async function sendMessage(speakResponse = false) {
   sendButton.setAttribute("aria-busy", "true");
   const processing = document.querySelector<HTMLParagraphElement>("#processing-status")!;
   processing.removeAttribute("hidden");
+  processing.textContent = speakResponse ? "Processando sua solicitação de voz..." : "Processando sua solicitação...";
+  setInteractionStatus("Enviando solicitação...", "thinking");
+  let optimisticMessageId: string | null = null;
+  let requestConversationId: string | null = null;
   try {
     if (!selectedConversation) await createConversation(content.slice(0, 48));
 
     const conversationId = selectedConversation!.id;
+    requestConversationId = conversationId;
+    optimisticMessageId = `pending-${Date.now()}`;
+    selectedConversation!.messages.push({
+      id: optimisticMessageId,
+      role: "user",
+      content,
+      timestamp: new Date().toISOString()
+    });
+    renderMessages();
+    setInteractionStatus("Jarvis está pensando...", "thinking");
     const turn = await invoke<Turn>("send_message", {
       conversationId,
       content,
@@ -562,7 +648,19 @@ async function sendMessage(speakResponse = false) {
     });
     if (input.value === submittedValue) input.value = "";
     if (selectedConversation?.id === conversationId) {
-      selectedConversation.messages.push(turn.user_message, turn.assistant_message);
+      const optimisticIndex = selectedConversation.messages.findIndex(
+        (message) => message.id === optimisticMessageId
+      );
+      if (optimisticIndex >= 0) {
+        selectedConversation.messages.splice(
+          optimisticIndex,
+          1,
+          turn.user_message,
+          turn.assistant_message
+        );
+      } else {
+        selectedConversation.messages.push(turn.user_message, turn.assistant_message);
+      }
       renderMessages();
     }
     await refreshConversations();
@@ -571,21 +669,27 @@ async function sendMessage(speakResponse = false) {
         await invoke("speak_text", { text: turn.assistant_message.content });
       } catch (reason) {
         setInteractionStatus(`Resposta por voz indisponível: ${String(reason)}`);
+        logFrontend("ERROR", "voice.synthesis", reason);
       }
     } else {
-      setInteractionStatus("Resposta pronta");
+      setInteractionStatus("Resposta pronta", "completed");
     }
   } catch (reason) {
-    if (selectedConversation) {
+    logFrontend("ERROR", "interaction.send", reason);
+    if (requestConversationId) {
       try {
-        selectedConversation = await invoke<Conversation>("get_conversation", {
-          conversationId: selectedConversation.id
+        const recoveredConversation = await invoke<Conversation>("get_conversation", {
+          conversationId: requestConversationId
         });
-        renderMessages();
-      } catch {
-        // Keep the original request error visible if history recovery also fails.
+        if (selectedConversation?.id === requestConversationId) {
+          selectedConversation = recoveredConversation;
+          renderMessages();
+        }
+      } catch (recoveryError) {
+        logFrontend("ERROR", "interaction.history_recovery", recoveryError);
       }
     }
+    setInteractionStatus("Solicitação não concluída", "error");
     showChatError(`Não foi possível enviar a mensagem: ${String(reason)}`);
   } finally {
     sendButton.disabled = false;
@@ -671,8 +775,13 @@ function showChatError(message: string) {
   error.removeAttribute("hidden");
 }
 
-function setInteractionStatus(message: string) {
-  document.querySelector<HTMLParagraphElement>("#interaction-status")!.textContent = message;
+function setInteractionStatus(
+  message: string,
+  state: "idle" | "listening" | "thinking" | "responding" | "completed" | "error" = "idle"
+) {
+  const status = document.querySelector<HTMLParagraphElement>("#interaction-status")!;
+  status.textContent = message;
+  status.dataset.state = state;
 }
 
 function showSkills() {
@@ -773,7 +882,11 @@ function stopMonitorRefresh() {
 }
 
 async function refreshMonitoring() {
+  if (monitorRefreshPending) return;
+  monitorRefreshPending = true;
+  try {
   const snapshot = await invoke<MonitoringSnapshot>("get_monitoring_state");
+  document.querySelector<HTMLDivElement>("#monitor-error")!.setAttribute("hidden", "");
   const tasks = document.querySelector<HTMLDivElement>("#monitor-tasks")!;
   tasks.innerHTML = snapshot.tasks.length
     ? snapshot.tasks.map((task) => `
@@ -817,6 +930,14 @@ async function refreshMonitoring() {
       <div><strong>Agente principal</strong><small>Disponível para conversas e ferramentas autorizadas</small></div>
     </article>
   `;
+  } catch (reason) {
+    logFrontend("ERROR", "monitor.refresh", reason);
+    const error = document.querySelector<HTMLDivElement>("#monitor-error")!;
+    error.textContent = `Não foi possível atualizar o monitoramento: ${String(reason)}`;
+    error.removeAttribute("hidden");
+  } finally {
+    monitorRefreshPending = false;
+  }
 }
 
 function showMonitor() {
@@ -873,10 +994,26 @@ async function showSettings() {
   }
   void refreshSecurity().catch((reason) => showSecurityError(String(reason)));
   void refreshMemory().catch((reason) => showSettingsError(String(reason)));
+  void refreshApplicationLogs().catch((reason) => showLogsError(String(reason)));
 }
 
 function showSettingsError(message: string) {
   const error = document.querySelector<HTMLDivElement>("#settings-error")!;
+  error.textContent = message;
+  error.removeAttribute("hidden");
+}
+
+async function refreshApplicationLogs() {
+  const result = await invoke<ApplicationLogView>("get_application_logs");
+  document.querySelector<HTMLParagraphElement>("#log-path")!.textContent = result.path;
+  const viewer = document.querySelector<HTMLTextAreaElement>("#log-viewer")!;
+  viewer.value = result.content.trimEnd();
+  viewer.scrollTop = viewer.scrollHeight;
+  document.querySelector<HTMLDivElement>("#logs-error")!.setAttribute("hidden", "");
+}
+
+function showLogsError(message: string) {
+  const error = document.querySelector<HTMLDivElement>("#logs-error")!;
   error.textContent = message;
   error.removeAttribute("hidden");
 }
@@ -1127,9 +1264,13 @@ document.querySelector<HTMLTextAreaElement>("#input")!.addEventListener("keydown
   }
 });
 document.querySelector("#search")!.addEventListener("input", (event) => {
-  void refreshConversations((event.target as HTMLInputElement).value).catch((reason) => {
-    showChatError(`Não foi possível pesquisar conversas: ${String(reason)}`);
-  });
+  const search = (event.target as HTMLInputElement).value;
+  window.clearTimeout(conversationSearchTimer);
+  conversationSearchTimer = window.setTimeout(() => {
+    void refreshConversations(search).catch((reason) => {
+      showChatError(`Não foi possível pesquisar conversas: ${String(reason)}`);
+    });
+  }, 160);
 });
 document.querySelector("#collapse")!.addEventListener("click", () => {
   document.querySelector("#sidebar")!.classList.add("collapsed");
@@ -1168,6 +1309,20 @@ document.querySelector("#refresh-monitor")!.addEventListener("click", () => {
 });
 document.querySelector("#refresh-memory")!.addEventListener("click", () => {
   void refreshMemory().catch((reason) => showSettingsError(String(reason)));
+});
+document.querySelector("#refresh-logs")!.addEventListener("click", async () => {
+  try {
+    await refreshApplicationLogs();
+  } catch (reason) {
+    showLogsError(`Não foi possível carregar os logs: ${String(reason)}`);
+  }
+});
+document.querySelector("#open-log-folder")!.addEventListener("click", async () => {
+  try {
+    await invoke("open_application_log_folder");
+  } catch (reason) {
+    showLogsError(`Não foi possível abrir a pasta de logs: ${String(reason)}`);
+  }
 });
 document.querySelector<HTMLFormElement>("#subagent-form")!.addEventListener("submit", async (event) => {
   event.preventDefault();
@@ -1353,6 +1508,10 @@ document.querySelector<HTMLFormElement>("#skill-form")!.addEventListener("submit
 });
 
 document.querySelector("#voice")!.addEventListener("click", async () => {
+  setInteractionStatus(
+    voiceListening ? "Desativando escuta..." : "Iniciando reconhecimento de voz...",
+    "listening"
+  );
   try {
     if (voiceListening) {
       await invoke("stop_voice_listener");
@@ -1368,22 +1527,24 @@ document.querySelector("#voice")!.addEventListener("click", async () => {
       voiceListening = true;
     }
   } catch (reason) {
+    setInteractionStatus("Falha ao controlar o microfone", "error");
     showChatError(`Não foi possível controlar a escuta: ${String(reason)}`);
   }
 });
 
-await listen<{ state: string }>("jarvis:voice-state", (event) => {
-  const state = event.payload.state;
+registerListener<{ state: string }>("jarvis:voice-state", (payload) => {
+  const state = payload.state;
   voiceListening = ["listening", "capturing", "awaiting_command", "speaking"].includes(state);
   const button = document.querySelector<HTMLButtonElement>("#voice")!;
   const stopButton = document.querySelector<HTMLButtonElement>("#stop-speech")!;
   button.classList.toggle("active", voiceListening);
   stopButton.hidden = state !== "speaking";
-  if (state === "awaiting_command") setInteractionStatus("Aguardando sua solicitação");
-  else if (state === "capturing") setInteractionStatus("Reconhecendo sua fala");
-  else if (state === "listening") setInteractionStatus("Aguardando “Jarvis”");
-  else if (state === "error") setInteractionStatus("Falha na escuta");
-  else if (state === "paused") setInteractionStatus("Escuta desativada");
+  if (state === "awaiting_command") setInteractionStatus("Aguardando sua solicitação", "listening");
+  else if (state === "capturing") setInteractionStatus("Reconhecendo sua fala", "listening");
+  else if (state === "listening") setInteractionStatus("Aguardando “Jarvis”", "listening");
+  else if (state === "speaking") setInteractionStatus("Respondendo por voz", "responding");
+  else if (state === "error") setInteractionStatus("Falha na escuta", "error");
+  else if (state === "paused") setInteractionStatus("Escuta desativada", "idle");
   button.title = state === "listening"
     ? "Escutando pela palavra Jarvis"
     : state === "awaiting_command"
@@ -1397,13 +1558,15 @@ await listen<{ state: string }>("jarvis:voice-state", (event) => {
           : "Escuta pausada";
 });
 
-await listen<{ state: string }>("jarvis:interaction-state", (event) => {
+registerListener<{ state: string }>("jarvis:interaction-state", (payload) => {
   const states: Record<string, string> = {
-    thinking: "Pensando",
-    completed: "Concluído",
-    error: "Ocorreu um erro"
+    thinking: "Jarvis está pensando...",
+    completed: "Resposta pronta",
+    error: "Solicitação não concluída"
   };
-  setInteractionStatus(states[event.payload.state] ?? "Pronto");
+  const state = payload.state;
+  const visualState = state === "thinking" ? "thinking" : state === "completed" ? "completed" : state === "error" ? "error" : "idle";
+  setInteractionStatus(states[state] ?? "Pronto", visualState);
 });
 
 document.querySelector("#stop-speech")!.addEventListener("click", async () => {
@@ -1414,7 +1577,7 @@ document.querySelector("#stop-speech")!.addEventListener("click", async () => {
   }
 });
 
-await listen("jarvis:tray-toggle-voice", async () => {
+registerListener("jarvis:tray-toggle-voice", async () => {
   try {
     if (voiceListening) {
       await invoke("stop_voice_listener");
@@ -1428,15 +1591,15 @@ await listen("jarvis:tray-toggle-voice", async () => {
   }
 });
 
-await listen("jarvis:open-settings", () => showSettings());
+registerListener("jarvis:open-settings", () => showSettings());
 
-await listen<PermissionRequest>("jarvis:permission-request", (event) => {
-  enqueuePermissionPrompt(event.payload);
+registerListener<PermissionRequest>("jarvis:permission-request", (payload) => {
+  enqueuePermissionPrompt(payload);
   void refreshSecurity().catch((reason) => showSecurityError(String(reason)));
 });
 
-await listen<{ text: string }>("jarvis:voice-command", async (event) => {
-  if (!event.payload.text) return;
+registerListener<{ text: string }>("jarvis:voice-command", async (payload) => {
+  if (!payload.text) return;
   if (document.querySelector<HTMLButtonElement>("#send")!.disabled) {
     showChatError("Estou terminando a resposta anterior. Tente a solicitação novamente.");
     await invoke("resume_voice_listener").catch((reason) => {
@@ -1445,13 +1608,13 @@ await listen<{ text: string }>("jarvis:voice-command", async (event) => {
     return;
   }
   window.clearTimeout(wakePromptTimer);
-  setInteractionStatus("Solicitação recebida");
+  setInteractionStatus("Comando de voz recebido", "thinking");
   const input = document.querySelector<HTMLTextAreaElement>("#input")!;
-  input.value = event.payload.text;
+  input.value = payload.text;
   await sendMessage(true);
 });
 
-await listen("jarvis:wake-word", async () => {
+registerListener("jarvis:wake-word", async () => {
   window.clearTimeout(wakePromptTimer);
   try {
     if (!selectedConversation) await createConversation();
@@ -1462,30 +1625,34 @@ await listen("jarvis:wake-word", async () => {
     document.querySelector("#settings-page")!.setAttribute("hidden", "");
     document.querySelector(".composer-wrap")!.removeAttribute("hidden");
     document.querySelector<HTMLTextAreaElement>("#input")!.focus();
-    setInteractionStatus("Ouvindo. Pode falar.");
+    setInteractionStatus("Ouvindo. Pode falar.", "listening");
     wakePromptTimer = window.setTimeout(() => {
-      setInteractionStatus("Ainda estou ouvindo");
+      setInteractionStatus("Ainda estou ouvindo", "listening");
       void invoke("speak_text", { text: "Olá, senhor. Qual é o problema?" })
-        .catch((reason) => setInteractionStatus(`Fala indisponível: ${String(reason)}`));
+        .catch((reason) => {
+          setInteractionStatus(`Fala indisponível: ${String(reason)}`, "error");
+          logFrontend("ERROR", "voice.synthesis", reason);
+        });
     }, wakeTimeoutSeconds * 1000);
   } catch (reason) {
+    setInteractionStatus("Não foi possível iniciar a interação por voz", "error");
     showChatError(`Não foi possível iniciar a interação: ${String(reason)}`);
   }
 });
 
-await listen<{ type: string; detail: string }>("jarvis:session-event", async (event) => {
-  if (event.payload.detail.includes("SessionLock")) {
+registerListener<{ type: string; detail: string }>("jarvis:session-event", async (payload) => {
+  if (payload.detail.includes("SessionLock")) {
     if (voiceListening) {
       await invoke("stop_voice_listener");
       voiceListening = false;
     }
-  } else if (event.payload.detail.includes("SessionUnlock")) {
+  } else if (payload.detail.includes("SessionUnlock")) {
     const settings = await invoke<AppSettings>("get_app_settings");
     if (settings.voice_in_background && settings.wake_word_enabled && !voiceListening) {
       await invoke("start_voice_listener");
       voiceListening = true;
     }
-  } else if (event.payload.detail.includes("Resume") && event.payload.type === "power_mode") {
+  } else if (payload.detail.includes("Resume") && payload.type === "power_mode") {
     const settings = await invoke<AppSettings>("get_app_settings");
     if (settings.voice_in_background && settings.wake_word_enabled && !voiceListening) {
       await invoke("start_voice_listener");
@@ -1493,6 +1660,8 @@ await listen<{ type: string; detail: string }>("jarvis:session-event", async (ev
     }
   }
 });
+
+await Promise.all(listenerRegistrations);
 
 void refreshConversations().catch((reason) => {
   showChatError(`Não foi possível carregar as conversas: ${String(reason)}`);

@@ -19,6 +19,9 @@ Backend isolado:
 - `database/`: SQLite.
 - `conversations/`: JSON de conversas por ano/mês.
 - `logs/system.log`: eventos JSONL.
+- `logs/jarvis.log`: diagnóstico do executável, com timestamp, nível e contexto;
+  rotaciona em 1 MiB e mantém até três arquivos anteriores. Também pode ser
+  aberto ou consultado em Configurações → Logs do aplicativo.
 - `skills/`: `SKILL.md` e `metadata.json`.
 - `modifications/`: diretório reservado.
 

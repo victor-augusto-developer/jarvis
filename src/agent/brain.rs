@@ -2,7 +2,7 @@ use crate::{config::Config, storage::json::JsonMessage};
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{future::Future, pin::Pin, time::Duration};
+use std::{future::Future, pin::Pin, sync::Arc, time::Duration};
 
 const MAX_TOOL_CALLS: usize = 6;
 const MAX_COMPLETION_ROUNDS: usize = 4;
@@ -12,6 +12,8 @@ pub type ToolExecutor<'a> = Box<
         + Send
         + 'a,
 >;
+
+pub type DiagnosticLogger = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
 #[derive(Deserialize)]
 struct ChatCompletionResponse {
@@ -49,6 +51,7 @@ pub async fn respond(
     history: &[JsonMessage],
     system_context: &[String],
     mut execute_tool: ToolExecutor<'_>,
+    diagnostic_logger: DiagnosticLogger,
 ) -> Result<String> {
     let messages: Vec<Value> = history
         .iter()
@@ -100,6 +103,7 @@ pub async fn respond(
     let mut total_tool_calls = 0;
     let mut completed_tool_calls = 0;
     for _ in 0..MAX_COMPLETION_ROUNDS {
+        diagnostic_logger("INFO", "Sending chat completion request");
         let response = client
             .post(&endpoint)
             .bearer_auth(config.groq_api_key())
@@ -111,18 +115,38 @@ pub async fn respond(
                 "tool_choice": "auto"
             }))
             .send()
-            .await
-            .with_context(|| {
-                if completed_tool_calls == 0 {
-                    "Groq request failed; check the network and API configuration".to_string()
-                } else {
-                    format!(
-                        "Groq request failed after {completed_tool_calls} tool operation(s) completed; \
-                         verify their results before retrying"
-                    )
-                }
-            })?;
+            .await;
+        let response = match response {
+            Ok(response) => response,
+            Err(error) => {
+                diagnostic_logger("ERROR", &format!("Chat completion request failed: {error}"));
+                return Err(error).with_context(|| {
+                    if completed_tool_calls == 0 {
+                        "Groq request failed; check the network and API configuration".to_string()
+                    } else {
+                        format!(
+                            "Groq request failed after {completed_tool_calls} tool operation(s) completed; \
+                             verify their results before retrying"
+                        )
+                    }
+                });
+            }
+        };
+        diagnostic_logger(
+            "INFO",
+            &format!(
+                "Chat completion response received; HTTP {}",
+                response.status()
+            ),
+        );
         if !response.status().is_success() {
+            diagnostic_logger(
+                "ERROR",
+                &format!(
+                    "Chat completion request returned HTTP {}",
+                    response.status()
+                ),
+            );
             if completed_tool_calls > 0 {
                 bail!(
                     "Groq returned HTTP {} after {completed_tool_calls} tool operation(s) completed; \
@@ -132,19 +156,25 @@ pub async fn respond(
             }
             bail!("Groq returned HTTP {}", response.status());
         }
-        let completion: ChatCompletionResponse = response
-            .json()
-            .await
-            .with_context(|| {
-                if completed_tool_calls == 0 {
-                    "Groq returned an invalid chat-completion response".to_string()
-                } else {
-                    format!(
-                        "Groq returned an invalid response after {completed_tool_calls} tool operation(s) completed; \
-                         verify their results before retrying"
-                    )
-                }
-            })?;
+        let completion: ChatCompletionResponse = match response.json().await {
+            Ok(completion) => completion,
+            Err(error) => {
+                diagnostic_logger(
+                    "ERROR",
+                    &format!("Invalid chat completion response: {error}"),
+                );
+                return Err(error).with_context(|| {
+                    if completed_tool_calls == 0 {
+                        "Groq returned an invalid chat-completion response".to_string()
+                    } else {
+                        format!(
+                            "Groq returned an invalid response after {completed_tool_calls} tool operation(s) completed; \
+                             verify their results before retrying"
+                        )
+                    }
+                });
+            }
+        };
         let message = completion
             .choices
             .into_iter()

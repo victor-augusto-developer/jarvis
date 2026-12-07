@@ -5,6 +5,10 @@ use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
 use uuid::Uuid;
 
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
+const LOG_BACKUPS: usize = 3;
+static JSONL_LOG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 pub async fn append_event(
     storage: &Storage,
     event_type: &str,
@@ -47,17 +51,51 @@ pub async fn append_event(
 }
 
 pub async fn append_jsonl(path: std::path::PathBuf, value: &Value) -> Result<()> {
+    let _guard = JSONL_LOG_LOCK.lock().await;
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
+    }
+    let mut line = serde_json::to_vec(value)?;
+    if line.len() as u64 > MAX_LOG_BYTES {
+        line = serde_json::to_vec(&serde_json::json!({
+            "event_type": "oversized_log_entry",
+            "original_bytes": line.len(),
+            "timestamp": super::json::local_timestamp(),
+        }))?;
+    }
+    line.push(b'\n');
+    let current_size = match tokio::fs::metadata(&path).await {
+        Ok(metadata) => metadata.len(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(error) => return Err(error.into()),
+    };
+    if current_size + line.len() as u64 > MAX_LOG_BYTES {
+        let oldest = rotated_path(&path, LOG_BACKUPS);
+        if tokio::fs::try_exists(&oldest).await? {
+            tokio::fs::remove_file(oldest).await?;
+        }
+        for index in (1..LOG_BACKUPS).rev() {
+            let source = rotated_path(&path, index);
+            if tokio::fs::try_exists(&source).await? {
+                tokio::fs::rename(source, rotated_path(&path, index + 1)).await?;
+            }
+        }
+        if tokio::fs::try_exists(&path).await? {
+            tokio::fs::rename(&path, rotated_path(&path, 1)).await?;
+        }
     }
     let mut file = OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)
         .await?;
-    let mut line = serde_json::to_vec(value)?;
-    line.push(b'\n');
     file.write_all(&line).await?;
     file.flush().await?;
     Ok(())
+}
+
+fn rotated_path(path: &std::path::Path, index: usize) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(format!(".{index}"));
+    path.with_file_name(name)
 }

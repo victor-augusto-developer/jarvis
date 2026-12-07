@@ -15,8 +15,8 @@
         "title": "Tipo Jarvis",
         "width": 1180,
         "height": 760,
-        "minWidth": 860,
-        "minHeight": 600,
+        "minWidth": 680,
+        "minHeight": 520,
         "resizable": true
       }
     ],

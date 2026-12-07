@@ -1,13 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use base64::Engine;
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
 };
-use std::{collections::HashMap, path::PathBuf};
+use std::{
+    collections::HashMap,
+    fs::{self, OpenOptions},
+    path::PathBuf,
+};
 use tauri::{
     menu::MenuBuilder,
     tray::{MouseButton, TrayIconBuilder, TrayIconEvent},
@@ -31,36 +35,243 @@ struct StorageState {
     storage: Mutex<Option<Storage>>,
 }
 
-fn parse_wake_command(text: &str) -> Option<Option<&str>> {
-    for (start, _) in text.char_indices() {
-        let end = start + "jarvis".len();
-        let Some(word) = text.get(start..end) else {
-            continue;
-        };
-        if !word.eq_ignore_ascii_case("jarvis") {
-            continue;
-        }
-        if text[..start]
-            .chars()
-            .next_back()
-            .is_some_and(|character| character.is_alphanumeric())
-        {
-            continue;
-        }
-        let rest = text.get(end..)?;
-        if rest
-            .chars()
-            .next()
-            .is_some_and(|character| character.is_alphanumeric())
-        {
-            continue;
-        }
-        let command = rest.trim_start_matches(|character: char| {
-            character.is_whitespace() || matches!(character, ',' | ':' | '.')
-        });
-        return Some((!command.is_empty()).then_some(command));
+struct LogState {
+    logger: Mutex<Option<ApplicationLogger>>,
+}
+
+struct ApplicationLogger {
+    directory: PathBuf,
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl ApplicationLogger {
+    fn open(directory: PathBuf) -> Result<Self, String> {
+        fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+        Ok(Self {
+            path: directory.join("jarvis.log"),
+            directory,
+            lock: Mutex::new(()),
+        })
     }
-    None
+
+    fn write(&self, level: &str, context: &str, message: &str) -> Result<(), String> {
+        let _guard = self.lock.lock().map_err(|_| "log lock failed")?;
+        let message = redact_log_message(message)
+            .chars()
+            .take(4000)
+            .collect::<String>();
+        let context = context.chars().take(128).collect::<String>();
+        let mut line = serde_json::to_vec(&serde_json::json!({
+            "timestamp": tipo_jarvis::storage::json::local_timestamp(),
+            "level": level,
+            "context": context,
+            "message": message,
+        }))
+        .map_err(|error| error.to_string())?;
+        line.push(b'\n');
+        self.rotate_if_needed(line.len() as u64)?;
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|error| error.to_string())?;
+        file.write_all(&line).map_err(|error| error.to_string())
+    }
+
+    fn rotate_if_needed(&self, incoming_bytes: u64) -> Result<(), String> {
+        const MAX_BYTES: u64 = 1024 * 1024;
+        const BACKUPS: usize = 3;
+        let current_size = match fs::metadata(&self.path) {
+            Ok(metadata) => metadata.len(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => return Err(error.to_string()),
+        };
+        if current_size + incoming_bytes <= MAX_BYTES {
+            return Ok(());
+        }
+
+        let oldest = self.directory.join(format!("jarvis.log.{BACKUPS}"));
+        if oldest.exists() {
+            fs::remove_file(oldest).map_err(|error| error.to_string())?;
+        }
+        for index in (1..BACKUPS).rev() {
+            let source = self.directory.join(format!("jarvis.log.{index}"));
+            if source.exists() {
+                fs::rename(
+                    source,
+                    self.directory.join(format!("jarvis.log.{}", index + 1)),
+                )
+                .map_err(|error| error.to_string())?;
+            }
+        }
+        if self.path.exists() {
+            fs::rename(&self.path, self.directory.join("jarvis.log.1"))
+                .map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+fn redact_log_message(message: &str) -> String {
+    let mut redacted = String::with_capacity(message.len());
+    let mut redact_next = false;
+    for token in message.split_whitespace() {
+        if !redacted.is_empty() {
+            redacted.push(' ');
+        }
+        let normalized = token.to_ascii_lowercase();
+        if redact_next {
+            if normalized == "bearer" {
+                redacted.push_str(token);
+            } else {
+                redacted.push_str("[REDACTED]");
+                redact_next = false;
+            }
+            continue;
+        }
+        if normalized == "bearer" || normalized == "authorization:" {
+            redacted.push_str(token);
+            redact_next = true;
+            continue;
+        }
+
+        let sensitive_assignment = ["api_key=", "api-key=", "token=", "password=", "secret="]
+            .iter()
+            .find_map(|marker| normalized.find(marker).map(|index| (marker, index)));
+        if let Some((marker, index)) = sensitive_assignment {
+            let value_start = index + marker.len();
+            redacted.push_str(&token[..value_start]);
+            redacted.push_str("[REDACTED]");
+        } else if let Some(index) = normalized.find("gsk_").or_else(|| normalized.find("sk-")) {
+            redacted.push_str(&token[..index]);
+            redacted.push_str("[REDACTED]");
+        } else {
+            redacted.push_str(token);
+        }
+    }
+    redacted
+}
+
+fn write_application_log(
+    app: &tauri::AppHandle,
+    level: &str,
+    context: &str,
+    message: &str,
+) -> Result<(), String> {
+    app.try_state::<LogState>()
+        .ok_or_else(|| "application logger is not initialized".to_string())
+        .and_then(|state| {
+            state
+                .logger
+                .lock()
+                .map_err(|_| "logger state lock failed".to_string())?
+                .as_ref()
+                .ok_or_else(|| "application logger is not initialized".to_string())?
+                .write(level, context, message)
+        })
+}
+
+fn log_application(app: &tauri::AppHandle, level: &str, context: &str, message: &str) {
+    if let Err(error) = write_application_log(app, level, context, message) {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "Jarvis diagnostic log write failed: {error}"
+        );
+    }
+}
+
+#[tauri::command]
+fn log_frontend_event(
+    app: tauri::AppHandle,
+    level: String,
+    context: String,
+    message: String,
+) -> Result<(), String> {
+    let level = match level.as_str() {
+        "INFO" | "WARN" | "ERROR" | "DEBUG" => level,
+        _ => return Err("unsupported log level".to_string()),
+    };
+    write_application_log(&app, &level, &context, &message)
+}
+
+#[derive(serde::Serialize)]
+struct ApplicationLogView {
+    path: String,
+    content: String,
+}
+
+#[tauri::command]
+fn get_application_logs(state: State<'_, LogState>) -> Result<ApplicationLogView, String> {
+    let logger = state
+        .logger
+        .lock()
+        .map_err(|_| "logger state lock failed")?;
+    let logger = logger
+        .as_ref()
+        .ok_or_else(|| "application logger is not initialized".to_string())?;
+    let _guard = logger.lock.lock().map_err(|_| "log lock failed")?;
+    let content = match fs::read_to_string(&logger.path) {
+        Ok(content) => content,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(error) => return Err(format!("could not read application logs: {error}")),
+    };
+    Ok(ApplicationLogView {
+        path: logger.path.display().to_string(),
+        content,
+    })
+}
+
+#[tauri::command]
+fn open_application_log_folder(app: tauri::AppHandle) -> Result<(), String> {
+    let directory = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("logs");
+    let mut command = if cfg!(target_os = "windows") {
+        let mut command = Command::new("explorer.exe");
+        command.arg(&directory);
+        command
+    } else if cfg!(target_os = "macos") {
+        let mut command = Command::new("open");
+        command.arg(&directory);
+        command
+    } else if cfg!(target_os = "linux") {
+        let mut command = Command::new("xdg-open");
+        command.arg(&directory);
+        command
+    } else {
+        return Err("Opening the log folder is not supported on this platform".to_string());
+    };
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|error| format!("could not open the log folder: {error}"))?;
+    log_application(&app, "INFO", "diagnostics", "User opened the log folder");
+    Ok(())
+}
+
+fn parse_wake_command(text: &str) -> Option<Option<&str>> {
+    let text = text.trim_start();
+    let word = text.get(.."jarvis".len())?;
+    if !word.eq_ignore_ascii_case("jarvis") {
+        return None;
+    }
+    let rest = text.get("jarvis".len()..)?;
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|character| character.is_alphanumeric())
+    {
+        return None;
+    }
+    let command = rest.trim_start_matches(|character: char| {
+        character.is_whitespace() || matches!(character, ',' | ':' | '.')
+    });
+    Some((!command.is_empty()).then_some(command))
 }
 
 fn resume_voice_session(app: &tauri::AppHandle, state: &VoiceState) {
@@ -97,6 +308,12 @@ fn handle_recognized_text(
             let _ = window.set_focus();
         }
         if let Some(command) = command {
+            log_application(
+                app,
+                "INFO",
+                "voice.recognition",
+                "Wake word and voice command received",
+            );
             let _ = stop_child_process(speech_process);
             awaiting_command.store(false, Ordering::SeqCst);
             if let Ok(mut voice_status) = status.lock() {
@@ -111,6 +328,7 @@ fn handle_recognized_text(
                 serde_json::json!({"text": command, "recognized": text}),
             );
         } else {
+            log_application(app, "INFO", "voice.recognition", "Wake word received");
             let _ = stop_child_process(speech_process);
             awaiting_command.store(true, Ordering::SeqCst);
             if let Ok(mut voice_status) = status.lock() {
@@ -123,6 +341,7 @@ fn handle_recognized_text(
             );
         }
     } else if awaiting_command.swap(false, Ordering::SeqCst) {
+        log_application(app, "INFO", "voice.recognition", "Voice command received");
         resume_after_speech.store(false, Ordering::SeqCst);
         let _ = stop_child_process(speech_process);
         if let Ok(mut voice_status) = status.lock() {
@@ -145,6 +364,12 @@ fn report_voice_process_exit(app: &tauri::AppHandle, status: &Arc<Mutex<String>>
         .map(|voice_status| voice_status.as_str() == "stopping")
         .unwrap_or(false);
     if !stopping {
+        log_application(
+            app,
+            "ERROR",
+            "voice.recognition",
+            "Voice recognition process exited unexpectedly; inspect preceding stderr diagnostics",
+        );
         if let Ok(mut voice_status) = status.lock() {
             *voice_status = "error".to_string();
         }
@@ -154,7 +379,8 @@ fn report_voice_process_exit(app: &tauri::AppHandle, status: &Arc<Mutex<String>>
 
 #[cfg(test)]
 mod tests {
-    use super::parse_wake_command;
+    use super::{parse_wake_command, ApplicationLogger};
+    use std::fs;
 
     #[test]
     fn detects_wake_word_and_optional_command() {
@@ -183,6 +409,35 @@ mod tests {
         assert!(!settings.voice_in_background);
         assert!(!settings.wake_word_enabled);
         assert_eq!(settings.wake_timeout_seconds, 4);
+    }
+
+    #[test]
+    fn diagnostic_logger_redacts_credentials_and_rotates_files() {
+        let directory =
+            std::env::temp_dir().join(format!("tipo-jarvis-log-test-{}", uuid::Uuid::new_v4()));
+        let logger = ApplicationLogger::open(directory.clone()).unwrap();
+
+        logger
+            .write(
+                "ERROR",
+                "test",
+                "api_key=example-secret Bearer token-value Authorization: Bearer header-value gsk_example",
+            )
+            .unwrap();
+        let contents = fs::read_to_string(directory.join("jarvis.log")).unwrap();
+        assert!(!contents.contains("example-secret"));
+        assert!(!contents.contains("token-value"));
+        assert!(!contents.contains("header-value"));
+        assert!(!contents.contains("gsk_example"));
+        assert!(contents.contains("[REDACTED]"));
+
+        fs::write(directory.join("jarvis.log"), vec![b'x'; 1024 * 1024]).unwrap();
+        logger.write("INFO", "test", "rotate").unwrap();
+        assert!(directory.join("jarvis.log.1").is_file());
+        assert!(fs::read_to_string(directory.join("jarvis.log"))
+            .unwrap()
+            .contains("rotate"));
+        fs::remove_dir_all(directory).unwrap();
     }
 }
 
@@ -291,6 +546,12 @@ fn launch_speech(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|error| format!("failed to start speech synthesis: {error}"))?;
+    log_application(
+        &app,
+        "INFO",
+        "voice.synthesis",
+        "Speech synthesis process started",
+    );
     *state
         .speech_process
         .lock()
@@ -317,10 +578,22 @@ fn launch_speech(
             match process_guard.as_mut().map(Child::try_wait) {
                 Some(Ok(Some(exit))) => {
                     process_guard.take();
+                    log_application(
+                        &app,
+                        if exit.success() { "INFO" } else { "ERROR" },
+                        "voice.synthesis",
+                        &format!("Speech synthesis process exited with status {exit}"),
+                    );
                     Some(Some(exit.success()))
                 }
                 Some(Err(_)) => {
                     process_guard.take();
+                    log_application(
+                        &app,
+                        "ERROR",
+                        "voice.synthesis",
+                        "Could not read speech synthesis process status",
+                    );
                     Some(Some(false))
                 }
                 Some(Ok(None)) => None,
@@ -990,6 +1263,16 @@ async fn send_message(
     manager: State<'_, PermissionManager>,
     waiters: State<'_, PermissionWaiters>,
 ) -> Result<serde_json::Value, String> {
+    log_application(
+        &app,
+        "INFO",
+        "interaction.request",
+        &format!(
+            "User request received; source={}, characters={}",
+            if from_voice { "voice" } else { "text" },
+            content.chars().count()
+        ),
+    );
     let storage = state
         .storage
         .lock()
@@ -1032,10 +1315,28 @@ async fn send_message(
                 .await
             })
         });
-    let turn = match interaction::respond(&storage, &conversation_id, &content, execute_tool).await
+    let diagnostic_app = app.clone();
+    let diagnostic_logger: tipo_jarvis::agent::brain::DiagnosticLogger =
+        Arc::new(move |level, message| {
+            log_application(&diagnostic_app, level, "api.groq", message);
+        });
+    let turn = match interaction::respond(
+        &storage,
+        &conversation_id,
+        &content,
+        execute_tool,
+        diagnostic_logger,
+    )
+    .await
     {
         Ok(turn) => turn,
         Err(error) => {
+            log_application(
+                &app,
+                "ERROR",
+                "interaction.request",
+                &format!("Request processing failed: {error:#}"),
+            );
             let _ = app.emit(
                 "jarvis:interaction-state",
                 serde_json::json!({"state": "error"}),
@@ -1046,6 +1347,15 @@ async fn send_message(
             return Err(error.to_string());
         }
     };
+    log_application(
+        &app,
+        "INFO",
+        "interaction.response",
+        &format!(
+            "Assistant response received; characters={}",
+            turn.assistant_message.content.chars().count()
+        ),
+    );
     if from_voice && voice_listener_is_running(&voice_state.process) {
         voice_state
             .resume_after_speech
@@ -1337,6 +1647,12 @@ async fn start_voice_listener(
     state: State<'_, VoiceState>,
     settings: State<'_, AppSettingsState>,
 ) -> Result<(), String> {
+    log_application(
+        &app,
+        "INFO",
+        "voice.recognition",
+        "Starting voice recognition",
+    );
     let wake_word_enabled = settings
         .settings
         .lock()
@@ -1392,13 +1708,45 @@ async fn start_voice_listener(
             let resume_after_speech = Arc::clone(&state.resume_after_speech);
             let speech_process = Arc::clone(&state.speech_process);
             if let Some(stderr) = child.stderr.take() {
+                let app_handle = app.clone();
                 std::thread::spawn(move || {
-                    let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
+                    for line in BufReader::new(stderr).lines() {
+                        match line {
+                            Ok(line) if !line.trim().is_empty() => log_application(
+                                &app_handle,
+                                "ERROR",
+                                "voice.recognition",
+                                &line.chars().take(1000).collect::<String>(),
+                            ),
+                            Ok(_) => {}
+                            Err(error) => {
+                                log_application(
+                                    &app_handle,
+                                    "ERROR",
+                                    "voice.recognition",
+                                    &format!("Could not read voice engine stderr: {error}"),
+                                );
+                                break;
+                            }
+                        }
+                    }
                 });
             }
             std::thread::spawn(move || {
                 let reader = BufReader::new(stdout);
-                for line in reader.lines().map_while(Result::ok) {
+                for line in reader.lines() {
+                    let line = match line {
+                        Ok(line) => line,
+                        Err(error) => {
+                            log_application(
+                                &app_handle,
+                                "ERROR",
+                                "voice.recognition",
+                                &format!("Could not read voice engine stdout: {error}"),
+                            );
+                            break;
+                        }
+                    };
                     let text = line.trim();
                     if text.is_empty() {
                         continue;
@@ -1467,13 +1815,45 @@ while ($true) { Start-Sleep -Milliseconds 250 }
         let resume_after_speech = Arc::clone(&state.resume_after_speech);
         let speech_process = Arc::clone(&state.speech_process);
         if let Some(stderr) = child.stderr.take() {
+            let app_handle = app.clone();
             std::thread::spawn(move || {
-                let _ = std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink());
+                for line in BufReader::new(stderr).lines() {
+                    match line {
+                        Ok(line) if !line.trim().is_empty() => log_application(
+                            &app_handle,
+                            "ERROR",
+                            "voice.recognition",
+                            &line.chars().take(1000).collect::<String>(),
+                        ),
+                        Ok(_) => {}
+                        Err(error) => {
+                            log_application(
+                                &app_handle,
+                                "ERROR",
+                                "voice.recognition",
+                                &format!("Could not read Windows voice engine stderr: {error}"),
+                            );
+                            break;
+                        }
+                    }
+                }
             });
         }
         std::thread::spawn(move || {
             let reader = BufReader::new(stdout);
-            for line in reader.lines().map_while(Result::ok) {
+            for line in reader.lines() {
+                let line = match line {
+                    Ok(line) => line,
+                    Err(error) => {
+                        log_application(
+                            &app_handle,
+                            "ERROR",
+                            "voice.recognition",
+                            &format!("Could not read Windows voice engine stdout: {error}"),
+                        );
+                        break;
+                    }
+                };
                 let text = line.trim();
                 if text.is_empty() {
                     continue;
@@ -1739,6 +2119,9 @@ fn main() {
         .manage(StorageState {
             storage: Mutex::new(None),
         })
+        .manage(LogState {
+            logger: Mutex::new(None),
+        })
         .manage(PermissionManager::default())
         .manage(PermissionWaiters::default())
         .manage(AppSettingsState {
@@ -1753,7 +2136,40 @@ fn main() {
         })
         .setup(|app| {
             let app_data = app.path().app_data_dir()?;
-            let storage = tauri::async_runtime::block_on(Storage::open(app_data))?;
+            let logger = ApplicationLogger::open(app_data.join("logs")).map_err(|error| {
+                anyhow::anyhow!("failed to initialize application logs: {error}")
+            })?;
+            *app.state::<LogState>()
+                .logger
+                .lock()
+                .map_err(|_| anyhow::anyhow!("logger state lock failed"))? = Some(logger);
+            log_application(
+                app.handle(),
+                "INFO",
+                "startup",
+                &format!(
+                    "Application startup; version={}",
+                    app.package_info().version
+                ),
+            );
+            log_application(
+                app.handle(),
+                "INFO",
+                "startup",
+                "Initializing local database and application modules",
+            );
+            let storage = match tauri::async_runtime::block_on(Storage::open(&app_data)) {
+                Ok(storage) => storage,
+                Err(error) => {
+                    log_application(
+                        app.handle(),
+                        "ERROR",
+                        "startup",
+                        &format!("Storage initialization failed: {error:#}"),
+                    );
+                    return Err(error.into());
+                }
+            };
             let state = app.state::<StorageState>();
             *state
                 .storage
@@ -1761,48 +2177,76 @@ fn main() {
                 .map_err(|_| anyhow::anyhow!("storage lock failed"))? = Some(storage);
 
             let security_manager = app.state::<PermissionManager>();
-            if let Some(storage) = state
+            let initialized_storage = state
                 .storage
                 .lock()
                 .map_err(|_| anyhow::anyhow!("storage lock failed"))?
                 .clone()
-            {
-                tauri::async_runtime::block_on(security_manager.cancel_stale_requests(&storage))?;
+                .ok_or_else(|| anyhow::anyhow!("storage is not initialized"))?;
+            if let Err(error) = tauri::async_runtime::block_on(
+                security_manager.cancel_stale_requests(&initialized_storage),
+            ) {
+                log_application(
+                    app.handle(),
+                    "ERROR",
+                    "startup.security",
+                    &format!("Failed to clear stale permission requests: {error:#}"),
+                );
+                return Err(error.into());
             }
 
             let settings_state = app.state::<AppSettingsState>();
-            if let Some(storage) = state
-                .storage
+            let settings_row = tauri::async_runtime::block_on(async {
+                sqlx::query("SELECT value FROM settings WHERE key = 'app_behavior'")
+                    .fetch_optional(initialized_storage.pool())
+                    .await
+            });
+            match settings_row {
+                Ok(Some(row)) => {
+                    use sqlx::Row;
+                    let loaded_settings = row
+                        .try_get::<String, _>("value")
+                        .map_err(anyhow::Error::from)
+                        .and_then(|value| {
+                            serde_json::from_str::<AppSettings>(&value).map_err(anyhow::Error::from)
+                        });
+                    match loaded_settings {
+                        Ok(settings) => {
+                            *settings_state
+                                .settings
+                                .lock()
+                                .map_err(|_| anyhow::anyhow!("settings lock failed"))? = settings;
+                        }
+                        Err(error) => log_application(
+                            app.handle(),
+                            "WARN",
+                            "startup.settings",
+                            &format!("Could not restore saved application settings: {error}"),
+                        ),
+                    }
+                }
+                Ok(None) => {}
+                Err(error) => log_application(
+                    app.handle(),
+                    "WARN",
+                    "startup.settings",
+                    &format!("Could not query saved application settings: {error}"),
+                ),
+            }
+            let start_minimized = settings_state
+                .settings
                 .lock()
-                .ok()
-                .and_then(|storage| storage.clone())
-            {
-                if let Ok(row) = tauri::async_runtime::block_on(async {
-                    sqlx::query("SELECT value FROM settings WHERE key = 'app_behavior'")
-                        .fetch_optional(storage.pool())
-                        .await
-                }) {
-                    if let Some(row) = row {
-                        use sqlx::Row;
-                        if let Ok(value) = row.try_get::<String, _>("value") {
-                            if let Ok(settings) = serde_json::from_str::<AppSettings>(&value) {
-                                *settings_state
-                                    .settings
-                                    .lock()
-                                    .map_err(|_| anyhow::anyhow!("settings lock failed"))? =
-                                    settings;
-                            }
-                        }
-                        if settings_state
-                            .settings
-                            .lock()
-                            .map(|settings| settings.start_minimized)
-                            .unwrap_or(false)
-                        {
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.hide();
-                            }
-                        }
+                .map_err(|_| anyhow::anyhow!("settings lock failed"))?
+                .start_minimized;
+            if start_minimized {
+                if let Some(window) = app.get_webview_window("main") {
+                    if let Err(error) = window.hide() {
+                        log_application(
+                            app.handle(),
+                            "WARN",
+                            "startup.window",
+                            &format!("Could not hide the startup window: {error}"),
+                        );
                     }
                 }
             }
@@ -1862,6 +2306,12 @@ fn main() {
                 })
                 .build(app)?;
             let _ = tray;
+            log_application(
+                app.handle(),
+                "INFO",
+                "startup",
+                "Application initialization completed",
+            );
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -1897,6 +2347,9 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler!(
+            log_frontend_event,
+            get_application_logs,
+            open_application_log_folder,
             list_conversations,
             create_conversation,
             get_security_state,
