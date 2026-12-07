@@ -141,21 +141,33 @@ pub async fn respond(
             ),
         );
         if !response.status().is_success() {
-            diagnostic_logger(
-                "ERROR",
-                &format!(
-                    "Chat completion request returned HTTP {}",
-                    response.status()
-                ),
-            );
+            let status = response.status();
+            let body = response
+                .text()
+                .await
+                .context("Groq returned an error, but its response body could not be read")?;
+            let details = serde_json::from_str::<Value>(&body)
+                .ok()
+                .and_then(|value| {
+                    value
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .map(str::to_string)
+                })
+                .unwrap_or_else(|| body.clone())
+                .chars()
+                .take(1000)
+                .collect::<String>()
+                .replace(config.groq_api_key(), "[REDACTED]");
+            let error_message = format!("Groq returned HTTP {status}: {details}");
+            diagnostic_logger("ERROR", &error_message);
             if completed_tool_calls > 0 {
                 bail!(
-                    "Groq returned HTTP {} after {completed_tool_calls} tool operation(s) completed; \
-                     verify their results before retrying",
-                    response.status()
+                    "{error_message}; {completed_tool_calls} tool operation(s) completed, \
+                     verify their results before retrying"
                 );
             }
-            bail!("Groq returned HTTP {}", response.status());
+            bail!("{error_message}");
         }
         let completion: ChatCompletionResponse = match response.json().await {
             Ok(completion) => completion,

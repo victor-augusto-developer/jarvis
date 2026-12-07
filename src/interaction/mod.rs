@@ -39,11 +39,13 @@ pub async fn respond(
     )
     .await?;
     let response_result = async {
+        diagnostic_logger("INFO", "[interaction.processing] Checking local intents");
         match handle_memory_intent(storage, content).await? {
             Some(response) => Ok(response),
             None => match handle_note_intent(storage, conversation_id, content).await? {
                 Some(response) => Ok(response),
                 None => {
+                    diagnostic_logger("INFO", "[interaction.context] Loading conversation context, memories, and enabled skills");
                     let history = conversations::get(storage, conversation_id)
                         .await?
                         .context("conversation disappeared while processing the message")?;
@@ -88,10 +90,11 @@ pub async fn respond(
                     let preferences = crate::config::load_groq_preferences(storage)
                         .await
                         .context("failed to load Groq preferences")?;
-                    let config = Config::load_with_settings(
-                        Some(&preferences.model),
-                        preferences.credential_removed,
-                    )
+                    let runtime_settings = crate::config::load_runtime_settings(storage)
+                        .await
+                        .context("failed to load runtime settings")?;
+                    diagnostic_logger("INFO", "[ai.initialization] Initializing Groq client configuration");
+                    let config = Config::load_with_preferences(&preferences, &runtime_settings)
                     .context("failed to load Groq configuration")?;
                     brain::respond(
                         &config,

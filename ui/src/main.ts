@@ -60,7 +60,14 @@ type AppSettings = {
 
 type GroqSettings = {
   model: string;
+  base_url: string;
   api_key_configured: boolean;
+};
+
+type RuntimeSettings = {
+  jarvis_name: string;
+  jarvis_language: string;
+  vosk_model_path: string;
 };
 
 type SecurityMode = "full_autonomy" | "interactive" | "read_only";
@@ -150,6 +157,22 @@ type MonitoringSnapshot = {
     details: Record<string, unknown>;
     timestamp: string;
   }>;
+  health: {
+    backend: string;
+    storage: string;
+    ai: string;
+    ai_error: string | null;
+    voice: string;
+    overall: string;
+  };
+};
+
+type DiagnosticLogEntry = {
+  id: string;
+  timestamp: string;
+  level: "INFO" | "DEBUG" | "WARN" | "ERROR";
+  context: string;
+  message: string;
 };
 
 type ApplicationLogView = {
@@ -169,6 +192,9 @@ let monitorRefreshPending = false;
 let conversationSearchTimer: number | undefined;
 let groqApiKeyConfigured = false;
 let groqActionsBusy = false;
+let diagnosticEntries: DiagnosticLogEntry[] = [];
+let selectedLogLevel = "ALL";
+let currentMonitorHealth: MonitoringSnapshot["health"] | undefined;
 const listenerRegistrations: Promise<unknown>[] = [];
 
 document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
@@ -287,6 +313,30 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
         <button class="secondary-button" id="refresh-monitor">Atualizar</button>
       </div>
       <div class="skill-error" id="monitor-error" role="alert" hidden></div>
+      <div class="monitor-health" id="monitor-health"></div>
+      <section class="monitor-panel monitor-live-panel">
+        <div class="monitor-panel-heading">
+          <div>
+            <h2>Atividade e logs em tempo real</h2>
+            <p>Eventos recentes do frontend, backend, IA, voz e ferramentas.</p>
+          </div>
+          <div class="monitor-log-actions">
+            <select id="monitor-log-filter" aria-label="Filtrar logs por nível">
+              <option value="ALL">Todos os níveis</option>
+              <option value="INFO">INFO</option>
+              <option value="DEBUG">DEBUG</option>
+              <option value="WARN">WARN</option>
+              <option value="ERROR">ERROR</option>
+            </select>
+            <button class="secondary-button" id="monitor-open-logs" type="button">Abrir pasta de logs</button>
+          </div>
+        </div>
+        <div id="monitor-logs" class="monitor-log-list" aria-live="polite"></div>
+      </section>
+      <section class="monitor-panel monitor-events">
+        <h2>Últimos erros</h2>
+        <div id="monitor-errors" class="monitor-log-list"></div>
+      </section>
       <div class="monitor-grid">
         <section class="monitor-panel">
           <h2>Tarefas do agente</h2>
@@ -349,11 +399,16 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
           <label class="provider-field">
             Modelo
             <span class="model-input">
-              <input id="groq-model" type="text" list="groq-model-options" maxlength="128" placeholder="llama-3.3-70b-versatile" />
+              <input id="groq-model" type="text" list="groq-model-options" maxlength="128" value="llama-3.3-70b-versatile" placeholder="llama-3.3-70b-versatile" />
               <datalist id="groq-model-options"></datalist>
               <button class="secondary-button" id="load-groq-models" type="button">Carregar modelos</button>
             </span>
             <small>Escolha um modelo disponível na sua conta ou informe um identificador manualmente.</small>
+          </label>
+          <label class="provider-field">
+            Endpoint da API
+            <input id="groq-base-url" type="url" autocomplete="off" spellcheck="false" value="https://api.groq.com/openai/v1" />
+            <small>A chave só é enviada por HTTPS ao host oficial api.groq.com.</small>
           </label>
           <div class="provider-actions">
             <button class="primary-button" id="save-groq-settings" type="button">Salvar configuração</button>
@@ -362,6 +417,23 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
           </div>
           <p class="provider-status" id="groq-connection-status" role="status" aria-live="polite"></p>
         </div>
+      </section>
+      <section class="security-section" aria-labelledby="runtime-config-title">
+        <div class="section-title">
+          <p class="eyebrow">Configuração interna</p>
+          <h2 id="runtime-config-title">Identidade e voz</h2>
+        </div>
+        <div class="runtime-config-grid">
+          <label>Nome do assistente<input id="runtime-jarvis-name" maxlength="80" value="Tipo Jarvis" /></label>
+          <label>Idioma das respostas<input id="runtime-jarvis-language" maxlength="32" value="pt-BR" placeholder="pt-BR" /></label>
+          <label class="runtime-path-field">Pasta do modelo Vosk (Linux)<input id="runtime-vosk-path" maxlength="4096" placeholder="Deixe vazio para usar a localização padrão" /></label>
+        </div>
+        <p class="security-description">Alterações no nome e idioma valem para as próximas requisições. Alterar o modelo Vosk vale após reiniciar o reconhecimento de voz.</p>
+        <div class="settings-actions">
+          <button class="primary-button" id="save-runtime-settings" type="button">Salvar configurações</button>
+        </div>
+        <p class="provider-status" id="runtime-settings-status" role="status" aria-live="polite"></p>
+        <div class="skill-error" id="runtime-settings-error" role="alert" hidden></div>
       </section>
       <section class="settings-section" aria-labelledby="behavior-title">
         <div class="section-title">
@@ -524,12 +596,20 @@ if (window.innerWidth <= 740) {
 async function refreshGroqSettings() {
   const settings = await invoke<GroqSettings>("get_groq_settings");
   (document.querySelector<HTMLInputElement>("#groq-model")!).value = settings.model;
+  (document.querySelector<HTMLInputElement>("#groq-base-url")!).value = settings.base_url;
   const keyState = document.querySelector<HTMLSpanElement>("#groq-key-state")!;
   const indicator = document.querySelector<HTMLSpanElement>("#groq-key-indicator")!;
   keyState.textContent = settings.api_key_configured ? "Chave configurada" : "Chave não configurada";
   groqApiKeyConfigured = settings.api_key_configured;
   indicator.classList.toggle("configured", settings.api_key_configured);
   updateGroqActionState();
+}
+
+async function refreshRuntimeSettings() {
+  const settings = await invoke<RuntimeSettings>("get_runtime_settings");
+  (document.querySelector<HTMLInputElement>("#runtime-jarvis-name")!).value = settings.jarvis_name;
+  (document.querySelector<HTMLInputElement>("#runtime-jarvis-language")!).value = settings.jarvis_language;
+  (document.querySelector<HTMLInputElement>("#runtime-vosk-path")!).value = settings.vosk_model_path;
 }
 
 function updateGroqActionState() {
@@ -554,9 +634,11 @@ function showGroqConnectionStatus(message: string, state: "idle" | "success" | "
 async function saveGroqProviderSettings() {
   const apiKeyInput = document.querySelector<HTMLInputElement>("#groq-api-key")!;
   const model = document.querySelector<HTMLInputElement>("#groq-model")!.value.trim();
+  const baseUrl = document.querySelector<HTMLInputElement>("#groq-base-url")!.value.trim();
   await invoke("save_groq_settings", {
     apiKey: apiKeyInput.value.trim() || null,
-    model
+    model,
+    baseUrl
   });
   apiKeyInput.value = "";
   apiKeyInput.type = "password";
@@ -567,16 +649,28 @@ async function saveGroqProviderSettings() {
 }
 
 function logFrontend(level: "INFO" | "WARN" | "ERROR" | "DEBUG", context: string, reason: unknown) {
-  const message = reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason);
+  const message = reason instanceof Error
+    ? `${reason.name}: ${reason.message}${reason.stack ? `\n${reason.stack}` : ""}`
+    : String(reason);
   void tauriInvoke("log_frontend_event", { level, context, message }).catch((loggingError) => {
     console.error("Could not write Jarvis diagnostic log", loggingError);
   });
 }
 
 function invoke<T>(command: string, args?: Record<string, unknown>): Promise<T> {
-  return tauriInvoke<T>(command, args).catch((reason) => {
+  const started = performance.now();
+  const context = `command.${command}`;
+  if (command !== "log_frontend_event") {
+    logFrontend("DEBUG", context, "Started");
+  }
+  return tauriInvoke<T>(command, args).then((result) => {
     if (command !== "log_frontend_event") {
-      logFrontend("ERROR", `command.${command}`, reason);
+      logFrontend("DEBUG", context, `Completed in ${Math.round(performance.now() - started)} ms`);
+    }
+    return result;
+  }).catch((reason) => {
+    if (command !== "log_frontend_event") {
+      logFrontend("ERROR", context, reason);
     }
     throw reason;
   });
@@ -597,6 +691,8 @@ function registerListener<T>(
   });
   listenerRegistrations.push(registration);
 }
+
+registerListener<DiagnosticLogEntry>("jarvis:diagnostic-log", appendDiagnosticLog);
 
 window.addEventListener("error", (event) => {
   logFrontend("ERROR", "frontend.unhandled_error", event.error ?? event.message);
@@ -977,51 +1073,53 @@ async function refreshMonitoring() {
   if (monitorRefreshPending) return;
   monitorRefreshPending = true;
   try {
-  const snapshot = await invoke<MonitoringSnapshot>("get_monitoring_state");
-  document.querySelector<HTMLDivElement>("#monitor-error")!.setAttribute("hidden", "");
-  const tasks = document.querySelector<HTMLDivElement>("#monitor-tasks")!;
-  tasks.innerHTML = snapshot.tasks.length
-    ? snapshot.tasks.map((task) => `
+    const snapshot = await invoke<MonitoringSnapshot>("get_monitoring_state");
+    document.querySelector<HTMLDivElement>("#monitor-error")!.setAttribute("hidden", "");
+    renderMonitorHealth(snapshot.health);
+    const tasks = document.querySelector<HTMLDivElement>("#monitor-tasks")!;
+    tasks.innerHTML = snapshot.tasks.length
+      ? snapshot.tasks.map((task) => `
+        <article class="security-item">
+          <div>
+            <strong>${escapeHtml(task.agent_name)} · ${operationStatusLabel(task.status)}</strong>
+            <code>${escapeHtml(task.task_type)} · ${formatDuration(task.started_at, task.completed_at, task.status)}</code>
+            <small>${formatTimestamp(task.started_at)} · ${escapeHtml(task.detail ?? "")}${task.error ? ` · ${escapeHtml(task.error)}` : ""}</small>
+          </div>
+        </article>
+      `).join("")
+      : `<p class="empty-list">Nenhuma tarefa registrada.</p>`;
+
+    const tools = document.querySelector<HTMLDivElement>("#monitor-tools")!;
+    tools.innerHTML = snapshot.tools.length
+      ? snapshot.tools.map((tool) => `
+        <article class="security-item">
+          <div>
+            <strong>${escapeHtml(tool.tool_name)} · ${operationStatusLabel(tool.status)}</strong>
+            <code>${formatDuration(tool.started_at, tool.completed_at, tool.status)} · ${formatTimestamp(tool.started_at)}</code>
+            <small>${escapeHtml(tool.error ?? tool.result ?? "Sem resultado textual")}</small>
+          </div>
+        </article>
+      `).join("")
+      : `<p class="empty-list">Nenhuma ferramenta executada.</p>`;
+
+    const events = document.querySelector<HTMLDivElement>("#monitor-events")!;
+    events.innerHTML = snapshot.events.length
+      ? snapshot.events.map((event) => `
+        <article class="security-item audit-item">
+          <div>
+            <strong>${escapeHtml(event.event_type)}</strong>
+            <code>${escapeHtml(JSON.stringify(event.details))}</code>
+            <small>${formatTimestamp(event.timestamp)}</small>
+          </div>
+        </article>
+      `).join("")
+      : `<p class="empty-list">Nenhum evento registrado.</p>`;
+
+    document.querySelector<HTMLDivElement>("#agent-status-list")!.innerHTML = `
       <article class="security-item">
-        <div>
-          <strong>${escapeHtml(task.agent_name)} · ${escapeHtml(task.status)}</strong>
-          <code>${escapeHtml(task.task_type)}</code>
-          <small>${escapeHtml(task.detail ?? "")}${task.error ? ` · ${escapeHtml(task.error)}` : ""}</small>
-        </div>
+        <div><strong>Agente principal</strong><small>Disponível para conversas e ferramentas autorizadas</small></div>
       </article>
-    `).join("")
-    : `<p class="empty-list">Nenhuma tarefa registrada.</p>`;
-
-  const tools = document.querySelector<HTMLDivElement>("#monitor-tools")!;
-  tools.innerHTML = snapshot.tools.length
-    ? snapshot.tools.map((tool) => `
-      <article class="security-item">
-        <div>
-          <strong>${escapeHtml(tool.tool_name)} · ${escapeHtml(tool.status)}</strong>
-          <small>${escapeHtml(tool.error ?? tool.result ?? "Sem resultado textual")}</small>
-        </div>
-      </article>
-    `).join("")
-    : `<p class="empty-list">Nenhuma ferramenta executada.</p>`;
-
-  const events = document.querySelector<HTMLDivElement>("#monitor-events")!;
-  events.innerHTML = snapshot.events.length
-    ? snapshot.events.map((event) => `
-      <article class="security-item audit-item">
-        <div>
-          <strong>${escapeHtml(event.event_type)}</strong>
-          <code>${escapeHtml(JSON.stringify(event.details))}</code>
-          <small>${formatDate(event.timestamp)}</small>
-        </div>
-      </article>
-    `).join("")
-    : `<p class="empty-list">Nenhum evento registrado.</p>`;
-
-  document.querySelector<HTMLDivElement>("#agent-status-list")!.innerHTML = `
-    <article class="security-item">
-      <div><strong>Agente principal</strong><small>Disponível para conversas e ferramentas autorizadas</small></div>
-    </article>
-  `;
+    `;
   } catch (reason) {
     logFrontend("ERROR", "monitor.refresh", reason);
     const error = document.querySelector<HTMLDivElement>("#monitor-error")!;
@@ -1029,6 +1127,190 @@ async function refreshMonitoring() {
     error.removeAttribute("hidden");
   } finally {
     monitorRefreshPending = false;
+  }
+}
+
+function formatDuration(startedAt: string, completedAt: string | null, status: string) {
+  const duration = Math.max(0, Date.parse(completedAt ?? new Date().toISOString()) - Date.parse(startedAt));
+  const seconds = duration / 1000;
+  const label = seconds < 60
+    ? `${seconds.toFixed(1)} s`
+    : `${Math.floor(seconds / 60)} min ${Math.floor(seconds % 60)} s`;
+  if (completedAt) return label;
+  if (status === "waiting") return `${label} · aguardando`;
+  return `${label} · ${seconds >= 30 ? "demorando" : "em andamento"}`;
+}
+
+function operationStatusLabel(status: string) {
+  switch (status) {
+    case "running": return "Em andamento";
+    case "waiting": return "Aguardando resposta";
+    case "completed": return "Concluída";
+    case "failed": return "Falhou";
+    case "cancelled": return "Cancelada";
+    default: return status;
+  }
+}
+
+function renderMonitorHealth(health: MonitoringSnapshot["health"]) {
+  currentMonitorHealth = health;
+  const aiEvents = diagnosticEntries.filter((entry) => entry.context.startsWith("api.groq"));
+  const lastAiEvent = aiEvents[aiEvents.length - 1];
+  const aiLabel = health.ai === "not_configured"
+    ? "Chave não configurada"
+    : health.ai === "error"
+      ? `Falha ao consultar${health.ai_error ? `: ${health.ai_error}` : ""}`
+      : lastAiEvent?.level === "ERROR"
+        ? `Falha na última conexão: ${lastAiEvent.message.slice(0, 100)}`
+        : lastAiEvent?.message.includes("Sending chat completion request")
+          ? "Solicitação em andamento"
+          : lastAiEvent?.message.includes("connection test succeeded")
+            || /HTTP 2\d\d/.test(lastAiEvent?.message ?? "")
+            ? "Conexão validada"
+            : "Chave configurada · conexão não testada";
+  const voiceLabel = health.voice === "awaiting_command"
+    ? "Aguardando comando"
+    : health.voice === "listening"
+      ? "Reconhecimento ativo"
+      : health.voice === "capturing"
+        ? "Reconhecendo fala"
+        : health.voice === "speaking"
+          ? "Síntese em andamento"
+          : health.voice === "error"
+            ? "Falha"
+            : "Em espera";
+  const statusLabel = health.overall === "online"
+    ? "Operacional"
+    : health.overall === "needs_setup"
+      ? "Configuração necessária"
+      : "Atenção necessária";
+  const healthCards = [
+    ["Jarvis", statusLabel],
+    ["Frontend ↔ backend", health.backend === "online" ? "Conectado" : health.backend],
+    ["Armazenamento local", health.storage === "online" ? "Disponível" : health.storage],
+    ["Conexão com a IA", aiLabel],
+    ["Serviços de voz", voiceLabel]
+  ];
+  document.querySelector<HTMLDivElement>("#monitor-health")!.innerHTML = healthCards.map(([title, status]) => `
+    <article class="health-card">
+      <span>${escapeHtml(title)}</span>
+      <strong>${escapeHtml(status)}</strong>
+    </article>
+  `).join("");
+}
+
+function appendDiagnosticLog(entry: DiagnosticLogEntry) {
+  if (diagnosticEntries.some((existing) => existing.id === entry.id)) return;
+  diagnosticEntries.push(entry);
+  diagnosticEntries = diagnosticEntries.slice(-500);
+  if (!document.querySelector("#monitor-page")?.hasAttribute("hidden")) {
+    renderDiagnosticLogs();
+  }
+}
+
+function parseDiagnosticLogs(content: string): DiagnosticLogEntry[] {
+  return content.split("\n").filter(Boolean).map((line, index) => {
+    try {
+      const entry = JSON.parse(line) as Partial<DiagnosticLogEntry>;
+      if (entry.timestamp && entry.level && entry.context && typeof entry.message === "string") {
+        return {
+          id: entry.id ?? `${entry.timestamp}:${entry.context}:${index}`,
+          timestamp: entry.timestamp,
+          level: entry.level,
+          context: entry.context,
+          message: entry.message
+        } as DiagnosticLogEntry;
+      }
+    } catch {
+      return {
+        id: `unparsed:${index}`,
+        timestamp: new Date().toISOString(),
+        level: "WARN" as const,
+        context: "logs.parse",
+        message: line
+      };
+    }
+    return {
+      id: `invalid:${index}`,
+      timestamp: new Date().toISOString(),
+      level: "WARN" as const,
+      context: "logs.parse",
+      message: line
+    };
+  });
+}
+
+async function refreshMonitorLogs() {
+  const result = await invoke<ApplicationLogView>("get_application_logs");
+  const loaded = parseDiagnosticLogs(result.content);
+  const existing = new Set(diagnosticEntries.map((entry) => entry.id));
+  diagnosticEntries = [...diagnosticEntries, ...loaded.filter((entry) => !existing.has(entry.id))]
+    .slice(-500);
+  renderDiagnosticLogs();
+}
+
+function renderDiagnosticLogs() {
+  const container = document.querySelector<HTMLDivElement>("#monitor-logs");
+  if (!container) return;
+  const entries = diagnosticEntries
+    .filter((entry) => selectedLogLevel === "ALL" || entry.level === selectedLogLevel)
+    .slice(-200)
+    .reverse();
+  container.innerHTML = entries.length
+    ? entries.map((entry) => `
+      <article class="monitor-log-entry level-${entry.level.toLowerCase()}">
+        <div class="monitor-log-meta">
+          <strong>${escapeHtml(entry.level)}</strong>
+          <code>${escapeHtml(entry.context)}</code>
+          <time>${formatTimestamp(entry.timestamp)}</time>
+        </div>
+        <p>${escapeHtml(entry.message)}</p>
+        ${entry.level === "ERROR" ? `<button class="secondary-button copy-log-error" data-log-id="${escapeHtml(entry.id)}" type="button">Copiar detalhes técnicos</button>` : ""}
+      </article>
+    `).join("")
+    : `<p class="empty-list">Nenhum registro para este filtro.</p>`;
+  if (currentMonitorHealth) renderMonitorHealth(currentMonitorHealth);
+  renderLatestErrors();
+  for (const logContainer of [
+    container,
+    document.querySelector<HTMLDivElement>("#monitor-errors")!
+  ]) {
+    logContainer.querySelectorAll<HTMLButtonElement>(".copy-log-error").forEach((button) => {
+      button.addEventListener("click", () => void copyDiagnosticEntry(button));
+    });
+  }
+}
+
+function renderLatestErrors() {
+  const container = document.querySelector<HTMLDivElement>("#monitor-errors");
+  if (!container) return;
+  const entries = diagnosticEntries.filter((entry) => entry.level === "ERROR").slice(-5).reverse();
+  container.innerHTML = entries.length
+    ? entries.map((entry) => `
+      <article class="monitor-log-entry level-error">
+        <div class="monitor-log-meta">
+          <strong>ERROR</strong>
+          <code>${escapeHtml(entry.context)}</code>
+          <time>${formatTimestamp(entry.timestamp)}</time>
+        </div>
+        <p>${escapeHtml(entry.message)}</p>
+        <button class="secondary-button copy-log-error" data-log-id="${escapeHtml(entry.id)}" type="button">Copiar detalhes técnicos</button>
+      </article>
+    `).join("")
+    : `<p class="empty-list">Nenhum erro registrado.</p>`;
+}
+
+async function copyDiagnosticEntry(button: HTMLButtonElement) {
+  const entry = diagnosticEntries.find((item) => item.id === button.dataset.logId);
+  if (!entry) return;
+  try {
+    await navigator.clipboard.writeText(JSON.stringify(entry, null, 2));
+    button.textContent = "Detalhes copiados";
+  } catch (reason) {
+    logFrontend("ERROR", "monitor.copy_error", reason);
+    const error = document.querySelector<HTMLDivElement>("#monitor-error")!;
+    error.textContent = `Não foi possível copiar os detalhes: ${String(reason)}`;
+    error.removeAttribute("hidden");
   }
 }
 
@@ -1042,6 +1324,12 @@ function showMonitor() {
   document.querySelector("#monitor-page")!.removeAttribute("hidden");
   document.querySelector(".composer-wrap")!.setAttribute("hidden", "");
   void refreshMonitoring();
+  void refreshMonitorLogs().catch((reason) => {
+    logFrontend("ERROR", "monitor.logs", reason);
+    const error = document.querySelector<HTMLDivElement>("#monitor-error")!;
+    error.textContent = `Não foi possível carregar o histórico de logs: ${String(reason)}`;
+    error.removeAttribute("hidden");
+  });
   stopMonitorRefresh();
   monitorTimer = window.setInterval(() => void refreshMonitoring(), 3000);
 }
@@ -1087,6 +1375,9 @@ async function showSettings() {
   }
   void refreshGroqSettings().catch((reason) => {
     showGroqConnectionStatus(`Não foi possível carregar as configurações da Groq: ${String(reason)}`, "error");
+  });
+  void refreshRuntimeSettings().catch((reason) => {
+    showSettingsError(`Não foi possível carregar as configurações internas: ${String(reason)}`);
   });
   void refreshSecurity().catch((reason) => showSecurityError(String(reason)));
   void refreshMemory().catch((reason) => showSettingsError(String(reason)));
@@ -1345,6 +1636,18 @@ function formatDate(value: string) {
   });
 }
 
+function formatTimestamp(value: string) {
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf()) ? "" : date.toLocaleString("pt-BR", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  });
+}
+
 document.querySelector("#new-chat")!.addEventListener("click", async () => {
   try {
     await createConversation();
@@ -1402,6 +1705,19 @@ document.querySelector("#refresh-security")!.addEventListener("click", () => {
 });
 document.querySelector("#refresh-monitor")!.addEventListener("click", () => {
   void refreshMonitoring();
+});
+document.querySelector<HTMLSelectElement>("#monitor-log-filter")!.addEventListener("change", (event) => {
+  selectedLogLevel = (event.target as HTMLSelectElement).value;
+  renderDiagnosticLogs();
+});
+document.querySelector("#monitor-open-logs")!.addEventListener("click", async () => {
+  try {
+    await invoke("open_application_log_folder");
+  } catch (reason) {
+    const error = document.querySelector<HTMLDivElement>("#monitor-error")!;
+    error.textContent = `Não foi possível abrir a pasta de logs: ${String(reason)}`;
+    error.removeAttribute("hidden");
+  }
 });
 document.querySelector("#refresh-memory")!.addEventListener("click", () => {
   void refreshMemory().catch((reason) => showSettingsError(String(reason)));
@@ -1577,6 +1893,29 @@ document.querySelector("#toggle-groq-key")!.addEventListener("click", () => {
   input.type = visible ? "text" : "password";
   button.textContent = visible ? "Ocultar" : "Mostrar";
   button.setAttribute("aria-label", visible ? "Ocultar chave" : "Mostrar chave");
+});
+document.querySelector("#save-runtime-settings")!.addEventListener("click", async () => {
+  const button = document.querySelector<HTMLButtonElement>("#save-runtime-settings")!;
+  const error = document.querySelector<HTMLDivElement>("#runtime-settings-error")!;
+  const status = document.querySelector<HTMLParagraphElement>("#runtime-settings-status")!;
+  const settings: RuntimeSettings = {
+    jarvis_name: (document.querySelector<HTMLInputElement>("#runtime-jarvis-name")!).value.trim(),
+    jarvis_language: (document.querySelector<HTMLInputElement>("#runtime-jarvis-language")!).value.trim(),
+    vosk_model_path: (document.querySelector<HTMLInputElement>("#runtime-vosk-path")!).value.trim()
+  };
+  button.disabled = true;
+  status.textContent = "Salvando configurações locais...";
+  try {
+    await invoke("save_runtime_settings", { settings });
+    error.setAttribute("hidden", "");
+    status.textContent = "Configurações salvas. As próximas requisições usarão o nome e idioma atualizados.";
+  } catch (reason) {
+    status.textContent = "";
+    error.textContent = `Não foi possível salvar as configurações: ${String(reason)}`;
+    error.removeAttribute("hidden");
+  } finally {
+    button.disabled = false;
+  }
 });
 document.querySelector("#load-groq-models")!.addEventListener("click", async () => {
   const button = document.querySelector<HTMLButtonElement>("#load-groq-models")!;

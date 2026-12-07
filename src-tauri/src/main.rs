@@ -45,6 +45,15 @@ struct ApplicationLogger {
     lock: Mutex<()>,
 }
 
+#[derive(Clone, serde::Serialize)]
+struct ApplicationLogEntry {
+    id: String,
+    timestamp: String,
+    level: String,
+    context: String,
+    message: String,
+}
+
 impl ApplicationLogger {
     fn open(directory: PathBuf) -> Result<Self, String> {
         fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
@@ -55,20 +64,21 @@ impl ApplicationLogger {
         })
     }
 
-    fn write(&self, level: &str, context: &str, message: &str) -> Result<(), String> {
+    fn write(
+        &self,
+        level: &str,
+        context: &str,
+        message: &str,
+    ) -> Result<ApplicationLogEntry, String> {
         let _guard = self.lock.lock().map_err(|_| "log lock failed")?;
-        let message = redact_log_message(message)
-            .chars()
-            .take(4000)
-            .collect::<String>();
-        let context = context.chars().take(128).collect::<String>();
-        let mut line = serde_json::to_vec(&serde_json::json!({
-            "timestamp": tipo_jarvis::storage::json::local_timestamp(),
-            "level": level,
-            "context": context,
-            "message": message,
-        }))
-        .map_err(|error| error.to_string())?;
+        let entry = ApplicationLogEntry {
+            id: uuid::Uuid::new_v4().to_string(),
+            timestamp: tipo_jarvis::storage::json::local_timestamp(),
+            level: level.to_string(),
+            context: context.chars().take(128).collect(),
+            message: redact_log_message(message).chars().take(4000).collect(),
+        };
+        let mut line = serde_json::to_vec(&entry).map_err(|error| error.to_string())?;
         line.push(b'\n');
         self.rotate_if_needed(line.len() as u64)?;
         let mut file = OpenOptions::new()
@@ -76,7 +86,8 @@ impl ApplicationLogger {
             .append(true)
             .open(&self.path)
             .map_err(|error| error.to_string())?;
-        file.write_all(&line).map_err(|error| error.to_string())
+        file.write_all(&line).map_err(|error| error.to_string())?;
+        Ok(entry)
     }
 
     fn rotate_if_needed(&self, incoming_bytes: u64) -> Result<(), String> {
@@ -159,7 +170,8 @@ fn write_application_log(
     context: &str,
     message: &str,
 ) -> Result<(), String> {
-    app.try_state::<LogState>()
+    let entry = app
+        .try_state::<LogState>()
         .ok_or_else(|| "application logger is not initialized".to_string())
         .and_then(|state| {
             state
@@ -169,7 +181,14 @@ fn write_application_log(
                 .as_ref()
                 .ok_or_else(|| "application logger is not initialized".to_string())?
                 .write(level, context, message)
-        })
+        })?;
+    if let Err(error) = app.emit("jarvis:diagnostic-log", entry) {
+        let _ = writeln!(
+            std::io::stderr().lock(),
+            "Jarvis diagnostic event delivery failed: {error}"
+        );
+    }
+    Ok(())
 }
 
 fn log_application(app: &tauri::AppHandle, level: &str, context: &str, message: &str) {
@@ -290,6 +309,12 @@ fn await_voice_command(app: &tauri::AppHandle, state: &VoiceState) {
             "jarvis:voice-state",
             serde_json::json!({"state": "awaiting_command"}),
         );
+        log_application(
+            app,
+            "INFO",
+            "voice.recognition",
+            "Voice recognition is waiting for a command",
+        );
     }
 }
 
@@ -379,7 +404,7 @@ fn report_voice_process_exit(app: &tauri::AppHandle, status: &Arc<Mutex<String>>
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_wake_command, ApplicationLogger};
+    use super::{groq_api_error_details, parse_wake_command, ApplicationLogger};
     use std::fs;
     use tipo_jarvis::config::GroqPreferences;
 
@@ -422,18 +447,32 @@ mod tests {
     }
 
     #[test]
+    fn groq_authentication_errors_are_exposed_without_echoing_the_key() {
+        let details = groq_api_error_details(
+            r#"{"error":{"message":"Invalid API Key: gsk_sensitive_value"}}"#,
+            "gsk_sensitive_value",
+        );
+        assert!(details.contains("Invalid API Key"));
+        assert!(details.contains("[REDACTED]"));
+        assert!(!details.contains("gsk_sensitive_value"));
+    }
+
+    #[test]
     fn diagnostic_logger_redacts_credentials_and_rotates_files() {
         let directory =
             std::env::temp_dir().join(format!("tipo-jarvis-log-test-{}", uuid::Uuid::new_v4()));
         let logger = ApplicationLogger::open(directory.clone()).unwrap();
 
-        logger
+        let entry = logger
             .write(
                 "ERROR",
                 "test",
                 "api_key=example-secret Bearer token-value Authorization: Bearer header-value gsk_example",
             )
             .unwrap();
+        assert!(entry.message.contains("[REDACTED]"));
+        assert!(!entry.message.contains("example-secret"));
+        assert!(!entry.message.contains("token-value"));
         let contents = fs::read_to_string(directory.join("jarvis.log")).unwrap();
         assert!(!contents.contains("example-secret"));
         assert!(!contents.contains("token-value"));
@@ -506,6 +545,7 @@ struct AppSettingsState {
 #[derive(serde::Serialize)]
 struct GroqSettingsView {
     model: String,
+    base_url: String,
     api_key_configured: bool,
 }
 
@@ -731,7 +771,10 @@ async fn get_security_state(
 }
 
 #[tauri::command]
-async fn get_monitoring_state(state: State<'_, StorageState>) -> Result<serde_json::Value, String> {
+async fn get_monitoring_state(
+    state: State<'_, StorageState>,
+    voice_state: State<'_, VoiceState>,
+) -> Result<serde_json::Value, String> {
     let storage = state
         .storage
         .lock()
@@ -741,7 +784,37 @@ async fn get_monitoring_state(state: State<'_, StorageState>) -> Result<serde_js
     let snapshot = monitor::snapshot(&storage)
         .await
         .map_err(|error| error.to_string())?;
-    serde_json::to_value(snapshot).map_err(|error| error.to_string())
+    let preferences = tipo_jarvis::config::load_groq_preferences(&storage)
+        .await
+        .map_err(|error| error.to_string())?;
+    let ai_status =
+        match tipo_jarvis::config::Config::has_groq_api_key(preferences.credential_removed) {
+            Ok(true) => ("configured", None),
+            Ok(false) => ("not_configured", None),
+            Err(error) => ("error", Some(error.to_string())),
+        };
+    let voice = voice_state
+        .status
+        .lock()
+        .map_err(|_| "voice status lock failed")?
+        .clone();
+    let overall = if ai_status.0 == "error" || voice == "error" {
+        "degraded"
+    } else if ai_status.0 == "not_configured" {
+        "needs_setup"
+    } else {
+        "online"
+    };
+    let mut snapshot = serde_json::to_value(snapshot).map_err(|error| error.to_string())?;
+    snapshot["health"] = serde_json::json!({
+        "backend": "online",
+        "storage": "online",
+        "ai": ai_status.0,
+        "ai_error": ai_status.1,
+        "voice": voice,
+        "overall": overall
+    });
+    Ok(snapshot)
 }
 
 #[tauri::command]
@@ -758,11 +831,12 @@ async fn run_subagents(
     let preferences = tipo_jarvis::config::load_groq_preferences(&storage)
         .await
         .map_err(|error| error.to_string())?;
-    let config = tipo_jarvis::config::Config::load_with_settings(
-        Some(&preferences.model),
-        preferences.credential_removed,
-    )
-    .map_err(|error| error.to_string())?;
+    let runtime_settings = tipo_jarvis::config::load_runtime_settings(&storage)
+        .await
+        .map_err(|error| error.to_string())?;
+    let config =
+        tipo_jarvis::config::Config::load_with_preferences(&preferences, &runtime_settings)
+            .map_err(|error| error.to_string())?;
     let tasks = planner::plan(&config, &objective)
         .await
         .map_err(|error| error.to_string())?;
@@ -1085,6 +1159,7 @@ async fn execute_authorized_automation(
     task_id: String,
     conversation_id: Option<String>,
 ) -> anyhow::Result<serde_json::Value> {
+    let started = std::time::Instant::now();
     let tool_execution = monitor::start_tool(
         storage,
         Some(&task_id),
@@ -1093,6 +1168,12 @@ async fn execute_authorized_automation(
         Some(&arguments),
     )
     .await?;
+    log_application(
+        app,
+        "INFO",
+        "tool.execution",
+        &format!("Tool execution started: {tool}"),
+    );
     let (operation, resource) = match python_tools::describe_operation(&tool, &arguments).await {
         Ok(descriptor) => descriptor,
         Err(error) => {
@@ -1117,7 +1198,21 @@ async fn execute_authorized_automation(
         risk: Risk::Low,
     };
 
-    let authorization = manager.authorize(storage, &request).await?;
+    let authorization = match manager.authorize(storage, &request).await {
+        Ok(authorization) => authorization,
+        Err(error) => {
+            let message = error.to_string();
+            monitor::finish_tool(storage, &tool_execution.id, "failed", None, Some(&message))
+                .await?;
+            log_application(
+                app,
+                "ERROR",
+                "tool.permission",
+                &format!("Authorization check failed for tool {tool}: {error:#}"),
+            );
+            return Err(error);
+        }
+    };
     let authorization = match authorization {
         Authorization::Granted { .. } => authorization,
         Authorization::Denied(message) => {
@@ -1132,6 +1227,13 @@ async fn execute_authorized_automation(
             anyhow::bail!(message);
         }
         Authorization::RequiresApproval(prompt) => {
+            monitor::set_tool_status(storage, &tool_execution.id, "waiting").await?;
+            log_application(
+                app,
+                "INFO",
+                "tool.permission",
+                &format!("Waiting for user approval to run tool: {tool}"),
+            );
             let (sender, receiver) = oneshot::channel();
             waiters
                 .pending
@@ -1189,9 +1291,30 @@ async fn execute_authorized_automation(
                 }
                 Ok(Ok(true)) => {}
             }
-            manager.authorize(storage, &request).await?
+            match manager.authorize(storage, &request).await {
+                Ok(authorization) => authorization,
+                Err(error) => {
+                    let message = error.to_string();
+                    monitor::finish_tool(
+                        storage,
+                        &tool_execution.id,
+                        "failed",
+                        None,
+                        Some(&message),
+                    )
+                    .await?;
+                    log_application(
+                        app,
+                        "ERROR",
+                        "tool.permission",
+                        &format!("Authorization failed after user response for {tool}: {error:#}"),
+                    );
+                    return Err(error);
+                }
+            }
         }
     };
+    monitor::set_tool_status(storage, &tool_execution.id, "running").await?;
     let (permission_id, capability) = match authorization {
         Authorization::Granted {
             permission_id,
@@ -1241,6 +1364,15 @@ async fn execute_authorized_automation(
         Ok(value) => {
             monitor::finish_tool(storage, &tool_execution.id, "completed", Some(value), None)
                 .await?;
+            log_application(
+                app,
+                "INFO",
+                "tool.execution",
+                &format!(
+                    "Tool execution completed: {tool}; duration_ms={}",
+                    started.elapsed().as_millis()
+                ),
+            );
         }
         Err(error) => {
             monitor::finish_tool(
@@ -1251,6 +1383,15 @@ async fn execute_authorized_automation(
                 Some(&error.to_string()),
             )
             .await?;
+            log_application(
+                app,
+                "ERROR",
+                "tool.execution",
+                &format!(
+                    "Tool execution failed: {tool}; duration_ms={}; error={error:#}",
+                    started.elapsed().as_millis()
+                ),
+            );
         }
     }
     result
@@ -1286,6 +1427,7 @@ async fn send_message(
     manager: State<'_, PermissionManager>,
     waiters: State<'_, PermissionWaiters>,
 ) -> Result<serde_json::Value, String> {
+    let started = std::time::Instant::now();
     log_application(
         &app,
         "INFO",
@@ -1358,7 +1500,10 @@ async fn send_message(
                 &app,
                 "ERROR",
                 "interaction.request",
-                &format!("Request processing failed: {error:#}"),
+                &format!(
+                    "Request processing failed after {} ms: {error:#}\n{error:?}",
+                    started.elapsed().as_millis()
+                ),
             );
             let _ = app.emit(
                 "jarvis:interaction-state",
@@ -1375,8 +1520,9 @@ async fn send_message(
         "INFO",
         "interaction.response",
         &format!(
-            "Assistant response received; characters={}",
-            turn.assistant_message.content.chars().count()
+            "Assistant response received; characters={}, duration_ms={}",
+            turn.assistant_message.content.chars().count(),
+            started.elapsed().as_millis()
         ),
     );
     if from_voice && voice_listener_is_running(&voice_state.process) {
@@ -1605,20 +1751,63 @@ async fn get_groq_settings(state: State<'_, StorageState>) -> Result<GroqSetting
             .map_err(|error| error.to_string())?;
     Ok(GroqSettingsView {
         model: preferences.model,
+        base_url: preferences.base_url,
         api_key_configured,
     })
+}
+
+#[tauri::command]
+async fn get_runtime_settings(
+    state: State<'_, StorageState>,
+) -> Result<tipo_jarvis::config::RuntimeSettings, String> {
+    let storage = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock failed")?
+        .clone()
+        .ok_or("storage is not initialized")?;
+    tipo_jarvis::config::load_runtime_settings(&storage)
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn save_runtime_settings(
+    app: tauri::AppHandle,
+    settings: tipo_jarvis::config::RuntimeSettings,
+    state: State<'_, StorageState>,
+) -> Result<(), String> {
+    let storage = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock failed")?
+        .clone()
+        .ok_or("storage is not initialized")?;
+    tipo_jarvis::config::save_runtime_settings(&storage, &settings)
+        .await
+        .map_err(|error| error.to_string())?;
+    log_application(
+        &app,
+        "INFO",
+        "settings.runtime",
+        "Application identity, language, and voice model settings were updated",
+    );
+    Ok(())
 }
 
 #[tauri::command]
 async fn save_groq_settings(
     api_key: Option<String>,
     model: String,
+    base_url: String,
     state: State<'_, StorageState>,
 ) -> Result<(), String> {
     let model = model.trim();
     if model.is_empty() || model.len() > 128 || model.chars().any(char::is_control) {
         return Err("O nome do modelo deve ter entre 1 e 128 caracteres válidos.".to_string());
     }
+    let base_url = tipo_jarvis::config::Config::validate_groq_base_url(&base_url)
+        .map_err(|error| error.to_string())?;
     let storage = state
         .storage
         .lock()
@@ -1634,6 +1823,7 @@ async fn save_groq_settings(
         preferences.credential_removed = false;
     }
     preferences.model = model.to_string();
+    preferences.base_url = base_url;
     tipo_jarvis::config::save_groq_preferences(&storage, &preferences)
         .await
         .map_err(|error| error.to_string())?;
@@ -1688,18 +1878,20 @@ async fn request_groq_models(config: &tipo_jarvis::config::Config) -> Result<Vec
         .timeout(std::time::Duration::from_secs(20))
         .redirect(reqwest::redirect::Policy::none())
         .build()
-        .map_err(|_| "Não foi possível iniciar a solicitação de modelos.".to_string())?;
+        .map_err(|error| format!("Não foi possível iniciar a solicitação de modelos: {error}"))?;
     let response = client
         .get(endpoint)
         .bearer_auth(config.groq_api_key())
         .send()
         .await
-        .map_err(|_| "Não foi possível conectar à API da Groq.".to_string())?;
+        .map_err(|error| format!("Falha de comunicação com a API da Groq: {error}"))?;
     if !response.status().is_success() {
-        return Err(format!(
-            "A API da Groq rejeitou a solicitação (HTTP {}).",
-            response.status()
-        ));
+        let status = response.status();
+        let body = response.text().await.map_err(|error| {
+            format!("Groq retornou HTTP {status}; não foi possível ler o erro: {error}")
+        })?;
+        let details = groq_api_error_details(&body, config.groq_api_key());
+        return Err(format!("A API da Groq retornou HTTP {status}: {details}"));
     }
     #[derive(serde::Deserialize)]
     struct ModelList {
@@ -1709,8 +1901,8 @@ async fn request_groq_models(config: &tipo_jarvis::config::Config) -> Result<Vec
     struct ModelEntry {
         id: String,
     }
-    let models = response.json::<ModelList>().await.map_err(|_| {
-        "A API respondeu, mas a lista de modelos não pôde ser validada.".to_string()
+    let models = response.json::<ModelList>().await.map_err(|error| {
+        format!("A API respondeu, mas a lista de modelos não pôde ser validada: {error}")
     })?;
     let mut model_ids = models
         .data
@@ -1722,15 +1914,32 @@ async fn request_groq_models(config: &tipo_jarvis::config::Config) -> Result<Vec
     Ok(model_ids)
 }
 
+fn groq_api_error_details(body: &str, api_key: &str) -> String {
+    let details = serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|value| {
+            value
+                .pointer("/error/message")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| body.to_string());
+    details
+        .chars()
+        .take(1000)
+        .collect::<String>()
+        .replace(api_key, "[REDACTED]")
+}
+
 async fn configured_groq_client(storage: &Storage) -> Result<tipo_jarvis::config::Config, String> {
     let preferences = tipo_jarvis::config::load_groq_preferences(storage)
         .await
         .map_err(|error| error.to_string())?;
-    tipo_jarvis::config::Config::load_with_settings(
-        Some(&preferences.model),
-        preferences.credential_removed,
-    )
-    .map_err(|error| error.to_string())
+    let runtime_settings = tipo_jarvis::config::load_runtime_settings(storage)
+        .await
+        .map_err(|error| error.to_string())?;
+    tipo_jarvis::config::Config::load_with_preferences(&preferences, &runtime_settings)
+        .map_err(|error| error.to_string())
 }
 
 #[tauri::command]
@@ -1746,25 +1955,59 @@ async fn get_groq_models(state: State<'_, StorageState>) -> Result<Vec<String>, 
 }
 
 #[tauri::command]
-async fn test_groq_connection(state: State<'_, StorageState>) -> Result<String, String> {
+async fn test_groq_connection(
+    app: tauri::AppHandle,
+    state: State<'_, StorageState>,
+) -> Result<String, String> {
+    let started = std::time::Instant::now();
+    log_application(&app, "INFO", "api.groq.test", "Testing Groq API connection");
     let storage = state
         .storage
         .lock()
         .map_err(|_| "storage lock failed")?
         .clone()
         .ok_or("storage is not initialized")?;
-    let config = configured_groq_client(&storage).await?;
-    let models = request_groq_models(&config).await?;
-    if !models.iter().any(|model| model == config.groq_model()) {
-        return Err(format!(
-            "A chave é válida, mas o modelo “{}” não está disponível na conta.",
+    let result: Result<String, String> = async {
+        let config = configured_groq_client(&storage).await?;
+        let models = request_groq_models(&config).await?;
+        if !models.iter().any(|model| model == config.groq_model()) {
+            return Err(format!(
+                "A chave é válida, mas o modelo “{}” não está disponível na conta.",
+                config.groq_model()
+            ));
+        }
+        Ok(format!(
+            "Conexão validada. O modelo {} está disponível.",
             config.groq_model()
-        ));
+        ))
     }
-    Ok(format!(
-        "Conexão validada. O modelo {} está disponível.",
-        config.groq_model()
-    ))
+    .await;
+    match result {
+        Ok(message) => {
+            log_application(
+                &app,
+                "INFO",
+                "api.groq.test",
+                &format!(
+                    "Groq connection test succeeded in {} ms",
+                    started.elapsed().as_millis()
+                ),
+            );
+            Ok(message)
+        }
+        Err(error) => {
+            log_application(
+                &app,
+                "ERROR",
+                "api.groq.test",
+                &format!(
+                    "Groq connection test failed in {} ms: {error}",
+                    started.elapsed().as_millis()
+                ),
+            );
+            Err(error)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1799,7 +2042,7 @@ async fn save_app_settings(
     if !settings.wake_word_enabled {
         stop_voice_listener(app.clone(), voice_state).map_err(|error| error.to_string())?;
     } else if settings.voice_in_background {
-        start_voice_listener(app.clone(), voice_state, state)
+        start_voice_listener(app.clone(), voice_state, state, storage_state)
             .await
             .map_err(|error| error.to_string())?;
     }
@@ -1847,6 +2090,7 @@ async fn start_voice_listener(
     app: tauri::AppHandle,
     state: State<'_, VoiceState>,
     settings: State<'_, AppSettingsState>,
+    storage_state: State<'_, StorageState>,
 ) -> Result<(), String> {
     log_application(
         &app,
@@ -1862,6 +2106,21 @@ async fn start_voice_listener(
     if !wake_word_enabled {
         return Err("Enable wake-word recognition in settings before listening".to_string());
     }
+    let runtime_settings = if cfg!(target_os = "linux") {
+        let storage = storage_state
+            .storage
+            .lock()
+            .map_err(|_| "storage lock failed")?
+            .clone()
+            .ok_or("storage is not initialized")?;
+        Some(
+            tipo_jarvis::config::load_runtime_settings(&storage)
+                .await
+                .map_err(|error| error.to_string())?,
+        )
+    } else {
+        None
+    };
     let mut process = state
         .process
         .lock()
@@ -1881,6 +2140,7 @@ async fn start_voice_listener(
     }
 
     if cfg!(target_os = "linux") {
+        let runtime_settings = runtime_settings.ok_or("runtime settings are unavailable")?;
         let script = if cfg!(debug_assertions) {
             std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../automations/voice.py")
         } else {
@@ -1896,10 +2156,15 @@ async fn start_voice_listener(
                 script.display()
             ));
         }
-        let mut child = Command::new("python3")
+        let mut command = Command::new("python3");
+        command
             .arg(script)
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .stderr(Stdio::piped());
+        if !runtime_settings.vosk_model_path.trim().is_empty() {
+            command.env("VOSK_MODEL_PATH", runtime_settings.vosk_model_path);
+        }
+        let mut child = command
             .spawn()
             .map_err(|error| format!("failed to start Linux voice engine: {error}"))?;
         if let Some(stdout) = child.stdout.take() {
@@ -1969,6 +2234,12 @@ async fn start_voice_listener(
             .lock()
             .map_err(|_| "voice status lock failed")? = "listening".to_string();
         *process = Some(child);
+        log_application(
+            &app,
+            "INFO",
+            "voice.recognition",
+            "Voice recognition started and is listening",
+        );
         let _ = app.emit(
             "jarvis:voice-state",
             serde_json::json!({"state": "listening"}),
@@ -2091,6 +2362,12 @@ while ($true) { Start-Sleep -Milliseconds 250 }
         .lock()
         .map_err(|_| "voice status lock failed")? = "listening".to_string();
     *process = Some(child);
+    log_application(
+        &app,
+        "INFO",
+        "voice.recognition",
+        "Voice recognition started and is listening",
+    );
     let _ = app.emit(
         "jarvis:voice-state",
         serde_json::json!({"state": "listening"}),
@@ -2100,6 +2377,12 @@ while ($true) { Start-Sleep -Milliseconds 250 }
 
 #[tauri::command]
 fn stop_voice_listener(app: tauri::AppHandle, state: State<'_, VoiceState>) -> Result<(), String> {
+    log_application(
+        &app,
+        "INFO",
+        "voice.recognition",
+        "Stopping voice recognition",
+    );
     let mut process = state
         .process
         .lock()
@@ -2118,6 +2401,12 @@ fn stop_voice_listener(app: tauri::AppHandle, state: State<'_, VoiceState>) -> R
         .status
         .lock()
         .map_err(|_| "voice status lock failed")? = "paused".to_string();
+    log_application(
+        &app,
+        "INFO",
+        "voice.recognition",
+        "Voice recognition stopped",
+    );
     let _ = app.emit("jarvis:voice-state", serde_json::json!({"state": "paused"}));
     Ok(())
 }
@@ -2376,6 +2665,12 @@ fn main() {
                 .storage
                 .lock()
                 .map_err(|_| anyhow::anyhow!("storage lock failed"))? = Some(storage);
+            log_application(
+                app.handle(),
+                "INFO",
+                "startup.storage",
+                "Local database initialized",
+            );
 
             let security_manager = app.state::<PermissionManager>();
             let initialized_storage = state
@@ -2395,6 +2690,12 @@ fn main() {
                 );
                 return Err(error.into());
             }
+            log_application(
+                app.handle(),
+                "INFO",
+                "startup.security",
+                "Security and permission modules initialized",
+            );
 
             let settings_state = app.state::<AppSettingsState>();
             let settings_row = tauri::async_runtime::block_on(async {
@@ -2581,7 +2882,9 @@ fn main() {
             load_skill_content,
             get_app_settings,
             get_groq_settings,
+            get_runtime_settings,
             save_groq_settings,
+            save_runtime_settings,
             remove_groq_api_key,
             test_groq_connection,
             get_groq_models,

@@ -37,4 +37,9 @@ iniciar subprocessos Python.
 - Subagentes são textuais; não possuem tools locais.
 - O `memory` não envia histórico completo à Groq.
 - Skills são dados externos não confiáveis; seu Markdown não é executado.
-- Monitoramento usa snapshots SQLite a cada três segundos na página aberta.
+- Monitoramento usa snapshots SQLite a cada três segundos enquanto a página está
+  aberta e recebe logs estruturados do backend por eventos Tauri. Os logs também
+  são persistidos em JSONL com rotação limitada.
+- Preferências de integração e runtime são centralizadas em `src/config.rs` e
+  persistidas na tabela `settings`. Chaves de API ficam no cofre nativo do SO;
+  o frontend recebe apenas o estado configurado, nunca o segredo salvo.

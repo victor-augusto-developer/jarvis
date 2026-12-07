@@ -127,7 +127,7 @@ pub async fn finish_tool(
     let result_json = result.map(serde_json::to_string).transpose()?;
     let updated = sqlx::query(
         "UPDATE tool_executions SET status=?1, result=?2, error=?3, completed_at=?4
-         WHERE id=?5 AND status='running'",
+         WHERE id=?5 AND status IN ('running', 'waiting')",
     )
     .bind(status)
     .bind(result_json)
@@ -138,6 +138,24 @@ pub async fn finish_tool(
     .await?;
     if updated.rows_affected() != 1 {
         bail!("tool execution is not running");
+    }
+    Ok(())
+}
+
+pub async fn set_tool_status(storage: &Storage, execution_id: &str, status: &str) -> Result<()> {
+    if !matches!(status, "running" | "waiting") {
+        bail!("invalid active tool status");
+    }
+    let updated = sqlx::query(
+        "UPDATE tool_executions SET status=?1
+         WHERE id=?2 AND status IN ('running', 'waiting')",
+    )
+    .bind(status)
+    .bind(execution_id)
+    .execute(storage.pool())
+    .await?;
+    if updated.rows_affected() != 1 {
+        bail!("tool execution is not active");
     }
     Ok(())
 }
@@ -257,4 +275,49 @@ fn tool_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ToolExecutionSnapshot> 
         started_at: row.try_get("started_at")?,
         completed_at: row.try_get("completed_at")?,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn tool_can_wait_for_approval_then_finish_with_a_terminal_status() {
+        let data_root =
+            std::env::temp_dir().join(format!("tipo-jarvis-monitor-waiting-{}", Uuid::new_v4()));
+        let storage = Storage::open(&data_root).await.unwrap();
+        let tool = start_tool(
+            &storage,
+            None,
+            None,
+            "open_application",
+            Some(&serde_json::json!({"name": "Calculator"})),
+        )
+        .await
+        .unwrap();
+
+        set_tool_status(&storage, &tool.id, "waiting")
+            .await
+            .unwrap();
+        assert_eq!(
+            get_tool(&storage, &tool.id).await.unwrap().status,
+            "waiting"
+        );
+        finish_tool(
+            &storage,
+            &tool.id,
+            "cancelled",
+            None,
+            Some("Permission was denied."),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            get_tool(&storage, &tool.id).await.unwrap().status,
+            "cancelled"
+        );
+
+        storage.close().await;
+        tokio::fs::remove_dir_all(data_root).await.unwrap();
+    }
 }

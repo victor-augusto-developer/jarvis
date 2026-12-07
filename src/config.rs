@@ -10,6 +10,7 @@ const DEFAULT_GROQ_MODEL: &str = "llama-3.3-70b-versatile";
 #[serde(default)]
 pub struct ProviderPreferences {
     pub model: String,
+    pub base_url: String,
     pub credential_removed: bool,
 }
 
@@ -17,12 +18,31 @@ impl Default for ProviderPreferences {
     fn default() -> Self {
         Self {
             model: String::new(),
+            base_url: String::new(),
             credential_removed: false,
         }
     }
 }
 
 pub type GroqPreferences = ProviderPreferences;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RuntimeSettings {
+    pub jarvis_name: String,
+    pub jarvis_language: String,
+    pub vosk_model_path: String,
+}
+
+impl Default for RuntimeSettings {
+    fn default() -> Self {
+        Self {
+            jarvis_name: String::new(),
+            jarvis_language: String::new(),
+            vosk_model_path: String::new(),
+        }
+    }
+}
 
 #[derive(Clone)]
 #[allow(dead_code)]
@@ -57,7 +77,21 @@ impl Config {
         model_override: Option<&str>,
         credential_removed: bool,
     ) -> anyhow::Result<Self> {
-        let stored_api_key = if credential_removed {
+        Self::load_with_preferences(
+            &GroqPreferences {
+                model: model_override.unwrap_or_default().to_string(),
+                credential_removed,
+                ..GroqPreferences::default()
+            },
+            &RuntimeSettings::default(),
+        )
+    }
+
+    pub fn load_with_preferences(
+        provider_preferences: &GroqPreferences,
+        runtime_settings: &RuntimeSettings,
+    ) -> anyhow::Result<Self> {
+        let stored_api_key = if provider_preferences.credential_removed {
             None
         } else {
             get_stored_groq_api_key()?
@@ -65,32 +99,44 @@ impl Config {
         let environment_key = std::env::var("GROQ_API_KEY")
             .ok()
             .filter(|value| !value.trim().is_empty());
-        if model_override.is_none()
-            || (!credential_removed && stored_api_key.is_none() && environment_key.is_none())
+        if provider_preferences.model.trim().is_empty()
+            || provider_preferences.base_url.trim().is_empty()
+            || runtime_settings.jarvis_name.trim().is_empty()
+            || runtime_settings.jarvis_language.trim().is_empty()
+            || (!provider_preferences.credential_removed
+                && stored_api_key.is_none()
+                && environment_key.is_none())
         {
             Self::load_environment()?;
         }
         let groq_api_key = resolve_groq_api_key(
             stored_api_key,
             std::env::var("GROQ_API_KEY").ok(),
-            credential_removed,
+            provider_preferences.credential_removed,
         )?;
 
-        let groq_model = match model_override {
-            Some(model) => validate_groq_model(model)?,
-            None => groq_model()?,
+        let groq_model = if provider_preferences.model.trim().is_empty() {
+            groq_model()?
+        } else {
+            validate_groq_model(&provider_preferences.model)?
         };
-        let groq_base_url = std::env::var("GROQ_BASE_URL")
-            .ok()
-            .filter(|value| !value.trim().is_empty())
-            .unwrap_or_else(|| "https://api.groq.com/openai/v1".to_string());
+        let groq_base_url = non_empty_or(
+            &provider_preferences.base_url,
+            optional_env("GROQ_BASE_URL", "https://api.groq.com/openai/v1"),
+        );
 
         let config = Self {
             groq_api_key,
             groq_model,
             groq_base_url,
-            jarvis_name: optional_env("JARVIS_NAME", "Tipo Jarvis"),
-            jarvis_language: optional_env("JARVIS_LANGUAGE", "pt-BR"),
+            jarvis_name: non_empty_or(
+                &runtime_settings.jarvis_name,
+                optional_env("JARVIS_NAME", "Tipo Jarvis"),
+            ),
+            jarvis_language: non_empty_or(
+                &runtime_settings.jarvis_language,
+                optional_env("JARVIS_LANGUAGE", "pt-BR"),
+            ),
         };
 
         config.validate()?;
@@ -206,6 +252,20 @@ impl Config {
     pub fn remove_groq_api_key() -> anyhow::Result<()> {
         remove_api_key("groq")
     }
+
+    pub fn validate_groq_base_url(value: &str) -> anyhow::Result<String> {
+        let value = value.trim();
+        let url = url::Url::parse(value).context("Groq endpoint must be a valid URL")?;
+        if url.scheme() != "https"
+            || url.host_str() != Some("api.groq.com")
+            || url.port().is_some()
+            || !url.username().is_empty()
+            || url.password().is_some()
+        {
+            bail!("Groq endpoint must use HTTPS on the official api.groq.com host");
+        }
+        Ok(value.trim_end_matches('/').to_string())
+    }
 }
 
 fn resolve_groq_api_key(
@@ -259,6 +319,9 @@ pub async fn load_provider_preferences(
     if preferences.model.trim().is_empty() && provider == "groq" {
         preferences.model = Config::default_groq_model();
     }
+    if preferences.base_url.trim().is_empty() && provider == "groq" {
+        preferences.base_url = optional_env("GROQ_BASE_URL", "https://api.groq.com/openai/v1");
+    }
     Ok(preferences)
 }
 
@@ -268,6 +331,9 @@ pub async fn save_provider_preferences(
     preferences: &ProviderPreferences,
 ) -> anyhow::Result<()> {
     let storage_key = provider_storage_key(provider)?;
+    if provider == "groq" && !preferences.base_url.trim().is_empty() {
+        Config::validate_groq_base_url(&preferences.base_url)?;
+    }
     let timestamp = crate::storage::json::local_timestamp();
     let value =
         serde_json::to_string(preferences).context("could not encode provider preferences")?;
@@ -281,6 +347,84 @@ pub async fn save_provider_preferences(
     .execute(storage.pool())
     .await
     .context("could not save provider preferences")?;
+    Ok(())
+}
+
+pub async fn load_runtime_settings(storage: &Storage) -> anyhow::Result<RuntimeSettings> {
+    let row = sqlx::query("SELECT value FROM settings WHERE key = 'runtime_config'")
+        .fetch_optional(storage.pool())
+        .await
+        .context("could not load runtime settings")?;
+    let has_saved_settings = row.is_some();
+    let mut settings = if let Some(row) = row {
+        use sqlx::Row;
+        let value = row
+            .try_get::<String, _>("value")
+            .context("could not read saved runtime settings")?;
+        serde_json::from_str::<RuntimeSettings>(&value)
+            .context("saved runtime settings are invalid")?
+    } else {
+        Config::load_environment()?;
+        RuntimeSettings::default()
+    };
+    if settings.jarvis_name.trim().is_empty() {
+        settings.jarvis_name = if has_saved_settings {
+            "Tipo Jarvis".to_string()
+        } else {
+            optional_env("JARVIS_NAME", "Tipo Jarvis")
+        };
+    }
+    if settings.jarvis_language.trim().is_empty() {
+        settings.jarvis_language = if has_saved_settings {
+            "pt-BR".to_string()
+        } else {
+            optional_env("JARVIS_LANGUAGE", "pt-BR")
+        };
+    }
+    if settings.vosk_model_path.trim().is_empty() {
+        settings.vosk_model_path = if has_saved_settings {
+            String::new()
+        } else {
+            optional_env("VOSK_MODEL_PATH", "")
+        };
+    }
+    Ok(settings)
+}
+
+pub async fn save_runtime_settings(
+    storage: &Storage,
+    settings: &RuntimeSettings,
+) -> anyhow::Result<()> {
+    let jarvis_name = settings.jarvis_name.trim();
+    let jarvis_language = settings.jarvis_language.trim();
+    let vosk_model_path = settings.vosk_model_path.trim();
+    if jarvis_name.is_empty()
+        || jarvis_name.len() > 80
+        || jarvis_language.is_empty()
+        || jarvis_language.len() > 32
+        || vosk_model_path.len() > 4096
+        || [jarvis_name, jarvis_language, vosk_model_path]
+            .iter()
+            .any(|value| value.chars().any(char::is_control))
+    {
+        bail!("runtime settings contain an invalid name, language, or model path");
+    }
+    let settings = RuntimeSettings {
+        jarvis_name: jarvis_name.to_string(),
+        jarvis_language: jarvis_language.to_string(),
+        vosk_model_path: vosk_model_path.to_string(),
+    };
+    let timestamp = crate::storage::json::local_timestamp();
+    let value = serde_json::to_string(&settings).context("could not encode runtime settings")?;
+    sqlx::query(
+        "INSERT INTO settings (key, value, updated_at) VALUES ('runtime_config', ?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(value)
+    .bind(timestamp)
+    .execute(storage.pool())
+    .await
+    .context("could not save runtime settings")?;
     Ok(())
 }
 
@@ -371,6 +515,14 @@ fn optional_env(name: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+fn non_empty_or(value: &str, fallback: String) -> String {
+    if value.trim().is_empty() {
+        fallback
+    } else {
+        value.trim().to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -422,12 +574,14 @@ mod tests {
         let storage = Storage::open(&data_root).await.unwrap();
         let preferences = GroqPreferences {
             model: "model-v1".to_string(),
+            base_url: "https://api.groq.com/openai/v1".to_string(),
             credential_removed: true,
         };
 
         save_groq_preferences(&storage, &preferences).await.unwrap();
         let loaded = load_groq_preferences(&storage).await.unwrap();
         assert_eq!(loaded.model, "model-v1");
+        assert_eq!(loaded.base_url, "https://api.groq.com/openai/v1");
         assert!(loaded.credential_removed);
 
         storage.close().await;
@@ -443,6 +597,7 @@ mod tests {
         let storage = Storage::open(&data_root).await.unwrap();
         let preferences = ProviderPreferences {
             model: "custom-model".to_string(),
+            base_url: String::new(),
             credential_removed: false,
         };
 
@@ -507,5 +662,48 @@ mod tests {
         assert!(validate_groq_model("model\ninjected").is_err());
         assert!(validate_groq_model(&"m".repeat(129)).is_err());
         assert_eq!(validate_groq_model(" model-v1 ").unwrap(), "model-v1");
+    }
+
+    #[test]
+    fn groq_endpoint_must_remain_on_the_official_https_host() {
+        assert!(Config::validate_groq_base_url("http://api.groq.com/openai/v1").is_err());
+        assert!(Config::validate_groq_base_url("https://example.com/openai/v1").is_err());
+        assert!(Config::validate_groq_base_url("https://api.groq.com:8443/openai/v1").is_err());
+        assert_eq!(
+            Config::validate_groq_base_url("https://api.groq.com/openai/v1/").unwrap(),
+            "https://api.groq.com/openai/v1"
+        );
+    }
+
+    #[tokio::test]
+    async fn runtime_settings_persist_and_validate() {
+        let data_root = std::env::temp_dir().join(format!(
+            "tipo-jarvis-runtime-settings-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = Storage::open(&data_root).await.unwrap();
+        let settings = RuntimeSettings {
+            jarvis_name: "Jarvis local".to_string(),
+            jarvis_language: "pt-BR".to_string(),
+            vosk_model_path: "/models/vosk".to_string(),
+        };
+
+        save_runtime_settings(&storage, &settings).await.unwrap();
+        let loaded = load_runtime_settings(&storage).await.unwrap();
+        assert_eq!(loaded.jarvis_name, settings.jarvis_name);
+        assert_eq!(loaded.jarvis_language, settings.jarvis_language);
+        assert_eq!(loaded.vosk_model_path, settings.vosk_model_path);
+        assert!(save_runtime_settings(
+            &storage,
+            &RuntimeSettings {
+                jarvis_name: "Bad\nname".to_string(),
+                ..RuntimeSettings::default()
+            }
+        )
+        .await
+        .is_err());
+
+        storage.close().await;
+        tokio::fs::remove_dir_all(data_root).await.unwrap();
     }
 }
