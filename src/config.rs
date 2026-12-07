@@ -1,5 +1,28 @@
+use crate::storage::Storage;
 use anyhow::{bail, Context};
+use serde::{Deserialize, Serialize};
 use std::fmt;
+
+const GROQ_CREDENTIAL_SERVICE: &str = "com.tipo-jarvis.api";
+const DEFAULT_GROQ_MODEL: &str = "llama-3.3-70b-versatile";
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ProviderPreferences {
+    pub model: String,
+    pub credential_removed: bool,
+}
+
+impl Default for ProviderPreferences {
+    fn default() -> Self {
+        Self {
+            model: String::new(),
+            credential_removed: false,
+        }
+    }
+}
+
+pub type GroqPreferences = ProviderPreferences;
 
 #[derive(Clone)]
 #[allow(dead_code)]
@@ -27,22 +50,36 @@ impl fmt::Debug for Config {
 #[allow(dead_code)]
 impl Config {
     pub fn load() -> anyhow::Result<Self> {
-        if let Err(error) = dotenvy::dotenv() {
-            if error.not_found() {
-                if let Some(path) = Self::user_config_env_path() {
-                    if path.is_file() {
-                        dotenvy::from_path(&path).with_context(|| {
-                            format!("failed to load configuration from {}", path.display())
-                        })?;
-                    }
-                }
-            } else {
-                return Err(error).context("failed to load .env configuration");
-            }
-        }
+        Self::load_with_settings(None, false)
+    }
 
-        let groq_api_key = required_env("GROQ_API_KEY")?;
-        let groq_model = groq_model()?;
+    pub fn load_with_settings(
+        model_override: Option<&str>,
+        credential_removed: bool,
+    ) -> anyhow::Result<Self> {
+        let stored_api_key = if credential_removed {
+            None
+        } else {
+            get_stored_groq_api_key()?
+        };
+        let environment_key = std::env::var("GROQ_API_KEY")
+            .ok()
+            .filter(|value| !value.trim().is_empty());
+        if model_override.is_none()
+            || (!credential_removed && stored_api_key.is_none() && environment_key.is_none())
+        {
+            Self::load_environment()?;
+        }
+        let groq_api_key = resolve_groq_api_key(
+            stored_api_key,
+            std::env::var("GROQ_API_KEY").ok(),
+            credential_removed,
+        )?;
+
+        let groq_model = match model_override {
+            Some(model) => validate_groq_model(model)?,
+            None => groq_model()?,
+        };
         let groq_base_url = std::env::var("GROQ_BASE_URL")
             .ok()
             .filter(|value| !value.trim().is_empty())
@@ -58,6 +95,24 @@ impl Config {
 
         config.validate()?;
         Ok(config)
+    }
+
+    fn load_environment() -> anyhow::Result<()> {
+        if let Err(error) = dotenvy::dotenv() {
+            if error.not_found() {
+                if let Some(path) = Self::user_config_env_path() {
+                    if path.is_file() {
+                        dotenvy::from_path(&path).with_context(|| {
+                            format!("failed to load configuration from {}", path.display())
+                        })?;
+                    }
+                }
+            } else {
+                return Err(error).context("failed to load .env configuration");
+            }
+        }
+
+        Ok(())
     }
 
     fn user_config_env_path() -> Option<std::path::PathBuf> {
@@ -95,6 +150,9 @@ impl Config {
         if !base_url.username().is_empty() || base_url.password().is_some() {
             bail!("GROQ_BASE_URL must not contain credentials");
         }
+        if base_url.host_str() != Some("api.groq.com") || base_url.port().is_some() {
+            bail!("GROQ_BASE_URL must use the official api.groq.com service");
+        }
 
         Ok(())
     }
@@ -118,17 +176,171 @@ impl Config {
     pub fn jarvis_language(&self) -> &str {
         &self.jarvis_language
     }
-}
 
-fn required_env(name: &str) -> anyhow::Result<String> {
-    let value = std::env::var(name)
-        .with_context(|| format!("missing required environment variable {name}"))?;
-
-    if value.trim().is_empty() {
-        bail!("environment variable {name} cannot be empty");
+    pub fn default_groq_model() -> String {
+        let _ = Self::load_environment();
+        groq_model().unwrap_or_else(|_| DEFAULT_GROQ_MODEL.to_string())
     }
 
-    Ok(value)
+    pub fn has_groq_api_key(credential_removed: bool) -> anyhow::Result<bool> {
+        if credential_removed {
+            return Ok(false);
+        }
+        if get_stored_groq_api_key()?.is_some() {
+            return Ok(true);
+        }
+        if std::env::var("GROQ_API_KEY")
+            .ok()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return Ok(true);
+        }
+        Self::load_environment()?;
+        Ok(resolve_groq_api_key(None, std::env::var("GROQ_API_KEY").ok(), false).is_ok())
+    }
+
+    pub fn save_groq_api_key(api_key: &str) -> anyhow::Result<()> {
+        save_api_key("groq", api_key)
+    }
+
+    pub fn remove_groq_api_key() -> anyhow::Result<()> {
+        remove_api_key("groq")
+    }
+}
+
+fn resolve_groq_api_key(
+    stored_api_key: Option<String>,
+    environment_api_key: Option<String>,
+    credential_removed: bool,
+) -> anyhow::Result<String> {
+    if credential_removed {
+        bail!("Groq API key was removed");
+    }
+    stored_api_key
+        .filter(|value| !value.trim().is_empty())
+        .or_else(|| environment_api_key.filter(|value| !value.trim().is_empty()))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Groq API key is not configured; add one in Settings or configure GROQ_API_KEY"
+            )
+        })
+}
+
+pub async fn load_groq_preferences(storage: &Storage) -> anyhow::Result<GroqPreferences> {
+    load_provider_preferences(storage, "groq").await
+}
+
+pub async fn save_groq_preferences(
+    storage: &Storage,
+    preferences: &GroqPreferences,
+) -> anyhow::Result<()> {
+    save_provider_preferences(storage, "groq", preferences).await
+}
+
+pub async fn load_provider_preferences(
+    storage: &Storage,
+    provider: &str,
+) -> anyhow::Result<ProviderPreferences> {
+    let storage_key = provider_storage_key(provider)?;
+    let row = sqlx::query("SELECT value FROM settings WHERE key = ?1")
+        .bind(storage_key)
+        .fetch_optional(storage.pool())
+        .await
+        .context("could not load provider preferences")?;
+    let mut preferences = if let Some(row) = row {
+        use sqlx::Row;
+        let value = row
+            .try_get::<String, _>("value")
+            .context("could not read saved provider preferences")?;
+        serde_json::from_str(&value).context("saved provider preferences are invalid")?
+    } else {
+        ProviderPreferences::default()
+    };
+    if preferences.model.trim().is_empty() && provider == "groq" {
+        preferences.model = Config::default_groq_model();
+    }
+    Ok(preferences)
+}
+
+pub async fn save_provider_preferences(
+    storage: &Storage,
+    provider: &str,
+    preferences: &ProviderPreferences,
+) -> anyhow::Result<()> {
+    let storage_key = provider_storage_key(provider)?;
+    let timestamp = crate::storage::json::local_timestamp();
+    let value =
+        serde_json::to_string(preferences).context("could not encode provider preferences")?;
+    sqlx::query(
+        "INSERT INTO settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+    )
+    .bind(storage_key)
+    .bind(value)
+    .bind(timestamp)
+    .execute(storage.pool())
+    .await
+    .context("could not save provider preferences")?;
+    Ok(())
+}
+
+pub fn save_api_key(provider: &str, api_key: &str) -> anyhow::Result<()> {
+    let provider = validate_provider_id(provider)?;
+    let api_key = api_key.trim();
+    if api_key.is_empty() || api_key.len() > 4096 || api_key.chars().any(char::is_control) {
+        bail!("API key is empty or invalid");
+    }
+
+    credential_entry(provider)?
+        .set_password(api_key)
+        .context("could not save the API key in the system credential store")
+}
+
+pub fn remove_api_key(provider: &str) -> anyhow::Result<()> {
+    let provider = validate_provider_id(provider)?;
+    match credential_entry(provider)?.delete_credential() {
+        Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+        Err(error) => {
+            Err(error).context("could not remove the API key from the system credential store")
+        }
+    }
+}
+
+fn provider_storage_key(provider: &str) -> anyhow::Result<String> {
+    Ok(format!("ai_provider_{}", validate_provider_id(provider)?))
+}
+
+fn validate_provider_id(provider: &str) -> anyhow::Result<&str> {
+    if provider.is_empty()
+        || provider.len() > 32
+        || !provider.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'-' | b'_')
+        })
+    {
+        bail!("provider identifier is invalid");
+    }
+    Ok(provider)
+}
+
+fn credential_entry(provider: &str) -> anyhow::Result<keyring::Entry> {
+    keyring::Entry::new(GROQ_CREDENTIAL_SERVICE, provider)
+        .context("could not access the system credential store")
+}
+
+fn get_stored_groq_api_key() -> anyhow::Result<Option<String>> {
+    get_stored_api_key("groq")
+}
+
+fn get_stored_api_key(provider: &str) -> anyhow::Result<Option<String>> {
+    let provider = validate_provider_id(provider)?;
+    match credential_entry(provider)?.get_password() {
+        Ok(value) if !value.trim().is_empty() => Ok(Some(value)),
+        Ok(_) => bail!("the saved API key is empty; replace it in Settings"),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(error) => {
+            Err(error).context("could not read the API key from the system credential store")
+        }
+    }
 }
 
 fn groq_model() -> anyhow::Result<String> {
@@ -142,6 +354,14 @@ fn groq_model() -> anyhow::Result<String> {
     }
 
     bail!("missing required environment variable GROQ_MODEL or GROQ_MODELS")
+}
+
+fn validate_groq_model(model: &str) -> anyhow::Result<String> {
+    let model = model.trim();
+    if model.is_empty() || model.len() > 128 || model.chars().any(char::is_control) {
+        bail!("Groq model name is empty or invalid");
+    }
+    Ok(model.to_string())
 }
 
 fn optional_env(name: &str, default: &str) -> String {
@@ -171,6 +391,79 @@ mod tests {
     }
 
     #[test]
+    fn saved_key_is_preferred_and_removal_blocks_environment_fallback() {
+        assert_eq!(
+            resolve_groq_api_key(
+                Some("saved-key".to_string()),
+                Some("environment-key".to_string()),
+                false
+            )
+            .unwrap(),
+            "saved-key"
+        );
+        assert!(resolve_groq_api_key(
+            Some("saved-key".to_string()),
+            Some("environment-key".to_string()),
+            true
+        )
+        .is_err());
+        assert_eq!(
+            resolve_groq_api_key(None, Some("environment-key".to_string()), false).unwrap(),
+            "environment-key"
+        );
+    }
+
+    #[tokio::test]
+    async fn groq_preferences_persist_and_recover_model_and_removal_state() {
+        let data_root = std::env::temp_dir().join(format!(
+            "tipo-jarvis-groq-settings-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = Storage::open(&data_root).await.unwrap();
+        let preferences = GroqPreferences {
+            model: "model-v1".to_string(),
+            credential_removed: true,
+        };
+
+        save_groq_preferences(&storage, &preferences).await.unwrap();
+        let loaded = load_groq_preferences(&storage).await.unwrap();
+        assert_eq!(loaded.model, "model-v1");
+        assert!(loaded.credential_removed);
+
+        storage.close().await;
+        tokio::fs::remove_dir_all(data_root).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn provider_preferences_are_isolated_by_provider_id() {
+        let data_root = std::env::temp_dir().join(format!(
+            "tipo-jarvis-provider-settings-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let storage = Storage::open(&data_root).await.unwrap();
+        let preferences = ProviderPreferences {
+            model: "custom-model".to_string(),
+            credential_removed: false,
+        };
+
+        save_provider_preferences(&storage, "future-provider", &preferences)
+            .await
+            .unwrap();
+        let loaded = load_provider_preferences(&storage, "future-provider")
+            .await
+            .unwrap();
+        assert_eq!(loaded.model, "custom-model");
+        assert!(load_provider_preferences(&storage, "other-provider")
+            .await
+            .unwrap()
+            .model
+            .is_empty());
+
+        storage.close().await;
+        tokio::fs::remove_dir_all(data_root).await.unwrap();
+    }
+
+    #[test]
     fn config_rejects_invalid_base_url() {
         let config = Config {
             groq_api_key: "gsk_test".to_string(),
@@ -194,5 +487,25 @@ mod tests {
         };
 
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn config_rejects_non_groq_https_hosts() {
+        let config = Config {
+            groq_api_key: "gsk_test".to_string(),
+            groq_model: "test-model".to_string(),
+            groq_base_url: "https://proxy.example.com/openai/v1".to_string(),
+            jarvis_name: "Tipo Jarvis".to_string(),
+            jarvis_language: "pt-BR".to_string(),
+        };
+
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn groq_model_validation_rejects_control_characters_and_long_values() {
+        assert!(validate_groq_model("model\ninjected").is_err());
+        assert!(validate_groq_model(&"m".repeat(129)).is_err());
+        assert_eq!(validate_groq_model(" model-v1 ").unwrap(), "model-v1");
     }
 }

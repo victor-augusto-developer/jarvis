@@ -98,6 +98,7 @@ pub async fn respond(
 
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(75))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("failed to initialize Groq HTTP client")?;
     let mut total_tool_calls = 0;

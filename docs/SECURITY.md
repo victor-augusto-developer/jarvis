@@ -26,6 +26,12 @@ expiram em 30 segundos e são vinculadas a operação, recurso e ID único.
 
 ## Proteções
 
+- A chave da API Groq do desktop é armazenada no cofre de credenciais do
+  sistema, nunca no banco, interface compilada ou logs.
+- Requisições autenticadas da Groq usam apenas HTTPS no host oficial
+  `api.groq.com` e não seguem redirecionamentos para outros hosts.
+- O teste de conexão envia a chave apenas à API da Groq e não registra seu
+  conteúdo nem a resposta bruta do serviço.
 - Caminhos `.env`, `.ssh`, `.aws`, credenciais, chaves privadas e equivalentes
   são bloqueados.
 - Python valida assinatura, operação, recurso, expiração e replay.

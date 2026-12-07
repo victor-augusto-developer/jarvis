@@ -58,6 +58,11 @@ type AppSettings = {
   theme: string;
 };
 
+type GroqSettings = {
+  model: string;
+  api_key_configured: boolean;
+};
+
 type SecurityMode = "full_autonomy" | "interactive" | "read_only";
 type PermissionScope = "single_operation" | "task" | "session" | "permanent";
 
@@ -162,6 +167,8 @@ let permissionDecisionPending = false;
 let monitorTimer: number | undefined;
 let monitorRefreshPending = false;
 let conversationSearchTimer: number | undefined;
+let groqApiKeyConfigured = false;
+let groqActionsBusy = false;
 const listenerRegistrations: Promise<unknown>[] = [];
 
 document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
@@ -319,9 +326,48 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
       <div class="skills-header">
         <div>
           <p class="eyebrow">Preferências</p>
-          <h1>Comportamento do aplicativo</h1>
+          <h1>Configurações</h1>
         </div>
       </div>
+      <section class="security-section ai-provider-section" aria-labelledby="ai-provider-title">
+        <div class="security-heading">
+          <div>
+            <p class="eyebrow">APIs e modelos de IA</p>
+            <h2 id="ai-provider-title">Groq</h2>
+          </div>
+          <span class="provider-badge"><span id="groq-key-indicator"></span><span id="groq-key-state">Verificando configuração</span></span>
+        </div>
+        <div class="provider-card">
+          <label class="provider-field">
+            Chave de API
+            <span class="secret-input">
+              <input id="groq-api-key" type="password" autocomplete="new-password" spellcheck="false" placeholder="Cole sua chave da Groq" />
+              <button class="secondary-button" id="toggle-groq-key" type="button" aria-label="Mostrar chave">Mostrar</button>
+            </span>
+            <small>A chave é guardada no cofre de credenciais do sistema e nunca é exibida após salvar.</small>
+          </label>
+          <label class="provider-field">
+            Modelo
+            <span class="model-input">
+              <input id="groq-model" type="text" list="groq-model-options" maxlength="128" placeholder="llama-3.3-70b-versatile" />
+              <datalist id="groq-model-options"></datalist>
+              <button class="secondary-button" id="load-groq-models" type="button">Carregar modelos</button>
+            </span>
+            <small>Escolha um modelo disponível na sua conta ou informe um identificador manualmente.</small>
+          </label>
+          <div class="provider-actions">
+            <button class="primary-button" id="save-groq-settings" type="button">Salvar configuração</button>
+            <button class="secondary-button" id="test-groq-connection" type="button">Testar conexão</button>
+            <button class="danger-button" id="remove-groq-key" type="button" disabled>Remover chave</button>
+          </div>
+          <p class="provider-status" id="groq-connection-status" role="status" aria-live="polite"></p>
+        </div>
+      </section>
+      <section class="settings-section" aria-labelledby="behavior-title">
+        <div class="section-title">
+          <p class="eyebrow">Aplicativo</p>
+          <h2 id="behavior-title">Comportamento</h2>
+        </div>
       <div class="settings-grid">
         <label><input id="setting-start-minimized" type="checkbox" /> Iniciar minimizado</label>
         <label><input id="setting-start-windows" type="checkbox" /> Iniciar com o sistema</label>
@@ -343,8 +389,8 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
         <label>
           Tema
           <select id="setting-theme">
-            <option value="dark">Escuro</option>
-            <option value="light">Claro</option>
+            <option value="dark">Preto</option>
+            <option value="dim">Preto suave</option>
           </select>
         </label>
       </div>
@@ -353,6 +399,7 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
         <button class="secondary-button" id="reload-devices">Atualizar dispositivos de entrada</button>
       </div>
       <div class="audio-devices" id="audio-devices"></div>
+      </section>
       <section class="security-section" aria-labelledby="diagnostics-title">
         <div class="security-heading">
           <div>
@@ -472,6 +519,51 @@ document.querySelector<HTMLDivElement>("#app")!.innerHTML = `
 
 if (window.innerWidth <= 740) {
   document.querySelector("#sidebar")!.classList.add("collapsed");
+}
+
+async function refreshGroqSettings() {
+  const settings = await invoke<GroqSettings>("get_groq_settings");
+  (document.querySelector<HTMLInputElement>("#groq-model")!).value = settings.model;
+  const keyState = document.querySelector<HTMLSpanElement>("#groq-key-state")!;
+  const indicator = document.querySelector<HTMLSpanElement>("#groq-key-indicator")!;
+  keyState.textContent = settings.api_key_configured ? "Chave configurada" : "Chave não configurada";
+  groqApiKeyConfigured = settings.api_key_configured;
+  indicator.classList.toggle("configured", settings.api_key_configured);
+  updateGroqActionState();
+}
+
+function updateGroqActionState() {
+  for (const selector of ["#save-groq-settings", "#test-groq-connection", "#load-groq-models"]) {
+    document.querySelector<HTMLButtonElement>(selector)!.disabled = groqActionsBusy;
+  }
+  document.querySelector<HTMLButtonElement>("#remove-groq-key")!.disabled =
+    groqActionsBusy || !groqApiKeyConfigured;
+}
+
+function setGroqActionsBusy(busy: boolean) {
+  groqActionsBusy = busy;
+  updateGroqActionState();
+}
+
+function showGroqConnectionStatus(message: string, state: "idle" | "success" | "error" | "pending") {
+  const status = document.querySelector<HTMLParagraphElement>("#groq-connection-status")!;
+  status.textContent = message;
+  status.dataset.state = state;
+}
+
+async function saveGroqProviderSettings() {
+  const apiKeyInput = document.querySelector<HTMLInputElement>("#groq-api-key")!;
+  const model = document.querySelector<HTMLInputElement>("#groq-model")!.value.trim();
+  await invoke("save_groq_settings", {
+    apiKey: apiKeyInput.value.trim() || null,
+    model
+  });
+  apiKeyInput.value = "";
+  apiKeyInput.type = "password";
+  const visibilityButton = document.querySelector<HTMLButtonElement>("#toggle-groq-key")!;
+  visibilityButton.textContent = "Mostrar";
+  visibilityButton.setAttribute("aria-label", "Mostrar chave");
+  await refreshGroqSettings();
 }
 
 function logFrontend(level: "INFO" | "WARN" | "ERROR" | "DEBUG", context: string, reason: unknown) {
@@ -987,11 +1079,15 @@ async function showSettings() {
     (document.querySelector("#setting-wake-timeout") as HTMLInputElement).value = String(settings.wake_timeout_seconds);
     wakeTimeoutSeconds = settings.wake_timeout_seconds;
     (document.querySelector("#setting-close-behavior") as HTMLSelectElement).value = settings.close_behavior;
-    (document.querySelector("#setting-theme") as HTMLSelectElement).value = settings.theme || "dark";
-    applyTheme(settings.theme || "dark");
+    const theme = settings.theme === "dim" ? "dim" : "dark";
+    (document.querySelector("#setting-theme") as HTMLSelectElement).value = theme;
+    applyTheme(theme);
   } catch (reason) {
     showSettingsError(String(reason));
   }
+  void refreshGroqSettings().catch((reason) => {
+    showGroqConnectionStatus(`Não foi possível carregar as configurações da Groq: ${String(reason)}`, "error");
+  });
   void refreshSecurity().catch((reason) => showSecurityError(String(reason)));
   void refreshMemory().catch((reason) => showSettingsError(String(reason)));
   void refreshApplicationLogs().catch((reason) => showLogsError(String(reason)));
@@ -1238,7 +1334,7 @@ function escapeHtml(value: string) {
 }
 
 function applyTheme(theme: string) {
-  document.documentElement.dataset.theme = theme;
+  document.documentElement.dataset.theme = theme === "dim" ? "dim" : "dark";
 }
 
 function formatDate(value: string) {
@@ -1472,6 +1568,80 @@ document.querySelector("#save-settings")!.addEventListener("click", async () => 
     document.querySelector<HTMLDivElement>("#settings-error")!.setAttribute("hidden", "");
   } catch (reason) {
     showSettingsError(String(reason));
+  }
+});
+document.querySelector("#toggle-groq-key")!.addEventListener("click", () => {
+  const input = document.querySelector<HTMLInputElement>("#groq-api-key")!;
+  const button = document.querySelector<HTMLButtonElement>("#toggle-groq-key")!;
+  const visible = input.type === "password";
+  input.type = visible ? "text" : "password";
+  button.textContent = visible ? "Ocultar" : "Mostrar";
+  button.setAttribute("aria-label", visible ? "Ocultar chave" : "Mostrar chave");
+});
+document.querySelector("#load-groq-models")!.addEventListener("click", async () => {
+  const button = document.querySelector<HTMLButtonElement>("#load-groq-models")!;
+  setGroqActionsBusy(true);
+  button.textContent = "Carregando...";
+  showGroqConnectionStatus("Buscando modelos disponíveis na API da Groq...", "pending");
+  try {
+    const models = await invoke<string[]>("get_groq_models");
+    const options = document.querySelector<HTMLDataListElement>("#groq-model-options")!;
+    options.replaceChildren(...models.map((model) => {
+      const option = document.createElement("option");
+      option.value = model;
+      return option;
+    }));
+    showGroqConnectionStatus(
+      `${models.length} modelos disponíveis. Escolha um ou informe outro identificador.`,
+      "success"
+    );
+  } catch (reason) {
+    showGroqConnectionStatus(`Não foi possível carregar os modelos: ${String(reason)}`, "error");
+  } finally {
+    button.textContent = "Carregar modelos";
+    setGroqActionsBusy(false);
+  }
+});
+document.querySelector("#save-groq-settings")!.addEventListener("click", async () => {
+  setGroqActionsBusy(true);
+  showGroqConnectionStatus("Salvando no cofre de credenciais do sistema...", "pending");
+  try {
+    await saveGroqProviderSettings();
+    showGroqConnectionStatus("Configuração salva com segurança.", "success");
+  } catch (reason) {
+    showGroqConnectionStatus(`Não foi possível salvar: ${String(reason)}`, "error");
+  } finally {
+    setGroqActionsBusy(false);
+    await refreshGroqSettings().catch(() => undefined);
+  }
+});
+document.querySelector("#test-groq-connection")!.addEventListener("click", async () => {
+  setGroqActionsBusy(true);
+  showGroqConnectionStatus("Salvando e testando a conexão com a Groq...", "pending");
+  try {
+    await saveGroqProviderSettings();
+    const result = await invoke<string>("test_groq_connection");
+    showGroqConnectionStatus(result, "success");
+  } catch (reason) {
+    showGroqConnectionStatus(`Falha no teste: ${String(reason)}`, "error");
+    await refreshGroqSettings().catch(() => undefined);
+  } finally {
+    setGroqActionsBusy(false);
+  }
+});
+document.querySelector("#remove-groq-key")!.addEventListener("click", async () => {
+  if (!window.confirm("Remover a chave da Groq do cofre seguro do sistema?")) return;
+  setGroqActionsBusy(true);
+  showGroqConnectionStatus("Removendo chave...", "pending");
+  try {
+    await invoke("remove_groq_api_key");
+    document.querySelector<HTMLInputElement>("#groq-api-key")!.value = "";
+    await refreshGroqSettings();
+    showGroqConnectionStatus("Chave removida do cofre seguro.", "success");
+  } catch (reason) {
+    showGroqConnectionStatus(`Não foi possível remover a chave: ${String(reason)}`, "error");
+  } finally {
+    setGroqActionsBusy(false);
   }
 });
 document.querySelector("#reload-devices")!.addEventListener("click", async () => {

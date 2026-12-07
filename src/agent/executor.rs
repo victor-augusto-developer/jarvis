@@ -18,6 +18,7 @@ pub async fn execute(config: &Config, role: &str, objective: &str) -> Result<Str
     );
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(45))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("failed to initialize subagent executor")?;
     let response = client

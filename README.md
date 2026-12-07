@@ -363,6 +363,14 @@ chmod +x src-tauri/target/release/bundle/appimage/*.AppImage
 ./src-tauri/target/release/bundle/appimage/*.AppImage
 ```
 
+## Configuração de APIs e modelos
+
+No aplicativo desktop, configure a API da Groq em **Configurações → APIs e
+modelos de IA**. A chave fica no cofre de credenciais do sistema operacional
+(Windows Credential Manager no Windows), e o modelo fica nas configurações
+locais. A chave não é mostrada novamente após salvar nem incluída em logs.
+**Testar conexão** verifica a autenticação e a disponibilidade do modelo.
+
 ## Configuração do `.env`
 
 Crie o arquivo na raiz para execução em desenvolvimento:
@@ -390,17 +398,18 @@ Variáveis:
 
 | Variável | Necessidade | Comportamento |
 |---|---|---|
-| `GROQ_API_KEY` | Obrigatória | Bearer token enviado à Groq |
-| `GROQ_MODEL` | Obrigatória | Nome do modelo usado na API |
+| `GROQ_API_KEY` | Opcional no desktop | Fallback de desenvolvimento enviado à Groq |
+| `GROQ_MODEL` | Opcional no desktop | Nome do modelo usado na API |
 | `GROQ_MODELS` | Compatibilidade | Alternativa aceita pelo parser; usa o primeiro valor |
-| `GROQ_BASE_URL` | Opcional | Padrão `https://api.groq.com/openai/v1`; precisa ser HTTPS |
+| `GROQ_BASE_URL` | Opcional | Padrão `https://api.groq.com/openai/v1`; host oficial HTTPS obrigatório |
 | `JARVIS_NAME` | Opcional | Padrão `Tipo Jarvis` |
 | `JARVIS_LANGUAGE` | Opcional | Padrão `pt-BR` |
 | `VOSK_MODEL_PATH` | Voz Linux opcional | Caminho de um modelo Vosk |
 
-O arquivo `.env` está no `.gitignore` e nunca deve ser enviado ao Git.
-Não use o arquivo para colocar a chave em código-fonte, logs ou capturas.
-Redefinir ou alterar o modelo exige reiniciar o processo.
+O arquivo `.env` está no `.gitignore` e nunca deve ser enviado ao Git. Não use
+o arquivo para colocar a chave em código-fonte, logs ou capturas. No desktop,
+as alterações feitas pelas configurações entram em vigor nas próximas
+solicitações sem reiniciar o aplicativo.
 
 ## Instalação das dependências
 

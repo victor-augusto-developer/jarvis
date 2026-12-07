@@ -381,6 +381,7 @@ fn report_voice_process_exit(app: &tauri::AppHandle, status: &Arc<Mutex<String>>
 mod tests {
     use super::{parse_wake_command, ApplicationLogger};
     use std::fs;
+    use tipo_jarvis::config::GroqPreferences;
 
     #[test]
     fn detects_wake_word_and_optional_command() {
@@ -409,6 +410,15 @@ mod tests {
         assert!(!settings.voice_in_background);
         assert!(!settings.wake_word_enabled);
         assert_eq!(settings.wake_timeout_seconds, 4);
+    }
+
+    #[test]
+    fn older_groq_settings_default_to_legacy_credentials() {
+        let preferences: GroqPreferences =
+            serde_json::from_str(r#"{"model":"llama-test"}"#).unwrap();
+
+        assert_eq!(preferences.model, "llama-test");
+        assert!(!preferences.credential_removed);
     }
 
     #[test]
@@ -491,6 +501,12 @@ impl Default for AppSettings {
 
 struct AppSettingsState {
     settings: Arc<Mutex<AppSettings>>,
+}
+
+#[derive(serde::Serialize)]
+struct GroqSettingsView {
+    model: String,
+    api_key_configured: bool,
 }
 
 struct VoiceState {
@@ -739,7 +755,14 @@ async fn run_subagents(
         .map_err(|_| "storage lock failed")?
         .clone()
         .ok_or("storage is not initialized")?;
-    let config = tipo_jarvis::config::Config::load().map_err(|error| error.to_string())?;
+    let preferences = tipo_jarvis::config::load_groq_preferences(&storage)
+        .await
+        .map_err(|error| error.to_string())?;
+    let config = tipo_jarvis::config::Config::load_with_settings(
+        Some(&preferences.model),
+        preferences.credential_removed,
+    )
+    .map_err(|error| error.to_string())?;
     let tasks = planner::plan(&config, &objective)
         .await
         .map_err(|error| error.to_string())?;
@@ -1567,6 +1590,184 @@ async fn get_app_settings(state: State<'_, AppSettingsState>) -> Result<AppSetti
 }
 
 #[tauri::command]
+async fn get_groq_settings(state: State<'_, StorageState>) -> Result<GroqSettingsView, String> {
+    let storage = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock failed")?
+        .clone()
+        .ok_or("storage is not initialized")?;
+    let preferences = tipo_jarvis::config::load_groq_preferences(&storage)
+        .await
+        .map_err(|error| error.to_string())?;
+    let api_key_configured =
+        tipo_jarvis::config::Config::has_groq_api_key(preferences.credential_removed)
+            .map_err(|error| error.to_string())?;
+    Ok(GroqSettingsView {
+        model: preferences.model,
+        api_key_configured,
+    })
+}
+
+#[tauri::command]
+async fn save_groq_settings(
+    api_key: Option<String>,
+    model: String,
+    state: State<'_, StorageState>,
+) -> Result<(), String> {
+    let model = model.trim();
+    if model.is_empty() || model.len() > 128 || model.chars().any(char::is_control) {
+        return Err("O nome do modelo deve ter entre 1 e 128 caracteres válidos.".to_string());
+    }
+    let storage = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock failed")?
+        .clone()
+        .ok_or("storage is not initialized")?;
+    let mut preferences = tipo_jarvis::config::load_groq_preferences(&storage)
+        .await
+        .map_err(|error| error.to_string())?;
+    let previous_preferences = preferences.clone();
+    let api_key = api_key.filter(|key| !key.trim().is_empty());
+    if api_key.is_some() {
+        preferences.credential_removed = false;
+    }
+    preferences.model = model.to_string();
+    tipo_jarvis::config::save_groq_preferences(&storage, &preferences)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Some(api_key) = api_key {
+        if let Err(error) = tipo_jarvis::config::Config::save_groq_api_key(&api_key) {
+            if let Err(restore_error) =
+                tipo_jarvis::config::save_groq_preferences(&storage, &previous_preferences).await
+            {
+                return Err(format!(
+                    "{error}; additionally, could not restore previous API settings: {restore_error}"
+                ));
+            }
+            return Err(error.to_string());
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+async fn remove_groq_api_key(state: State<'_, StorageState>) -> Result<(), String> {
+    let storage = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock failed")?
+        .clone()
+        .ok_or("storage is not initialized")?;
+    let mut preferences = tipo_jarvis::config::load_groq_preferences(&storage)
+        .await
+        .map_err(|error| error.to_string())?;
+    let previous = preferences.credential_removed;
+    preferences.credential_removed = true;
+    tipo_jarvis::config::save_groq_preferences(&storage, &preferences)
+        .await
+        .map_err(|error| error.to_string())?;
+    if let Err(error) = tipo_jarvis::config::Config::remove_groq_api_key() {
+        preferences.credential_removed = previous;
+        if let Err(restore_error) =
+            tipo_jarvis::config::save_groq_preferences(&storage, &preferences).await
+        {
+            return Err(format!(
+                "{error}; additionally, could not restore API settings: {restore_error}"
+            ));
+        }
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+async fn request_groq_models(config: &tipo_jarvis::config::Config) -> Result<Vec<String>, String> {
+    let endpoint = format!("{}/models", config.groq_base_url().trim_end_matches('/'));
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| "Não foi possível iniciar a solicitação de modelos.".to_string())?;
+    let response = client
+        .get(endpoint)
+        .bearer_auth(config.groq_api_key())
+        .send()
+        .await
+        .map_err(|_| "Não foi possível conectar à API da Groq.".to_string())?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "A API da Groq rejeitou a solicitação (HTTP {}).",
+            response.status()
+        ));
+    }
+    #[derive(serde::Deserialize)]
+    struct ModelList {
+        data: Vec<ModelEntry>,
+    }
+    #[derive(serde::Deserialize)]
+    struct ModelEntry {
+        id: String,
+    }
+    let models = response.json::<ModelList>().await.map_err(|_| {
+        "A API respondeu, mas a lista de modelos não pôde ser validada.".to_string()
+    })?;
+    let mut model_ids = models
+        .data
+        .into_iter()
+        .map(|entry| entry.id)
+        .collect::<Vec<_>>();
+    model_ids.sort_unstable();
+    model_ids.dedup();
+    Ok(model_ids)
+}
+
+async fn configured_groq_client(storage: &Storage) -> Result<tipo_jarvis::config::Config, String> {
+    let preferences = tipo_jarvis::config::load_groq_preferences(storage)
+        .await
+        .map_err(|error| error.to_string())?;
+    tipo_jarvis::config::Config::load_with_settings(
+        Some(&preferences.model),
+        preferences.credential_removed,
+    )
+    .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn get_groq_models(state: State<'_, StorageState>) -> Result<Vec<String>, String> {
+    let storage = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock failed")?
+        .clone()
+        .ok_or("storage is not initialized")?;
+    let config = configured_groq_client(&storage).await?;
+    request_groq_models(&config).await
+}
+
+#[tauri::command]
+async fn test_groq_connection(state: State<'_, StorageState>) -> Result<String, String> {
+    let storage = state
+        .storage
+        .lock()
+        .map_err(|_| "storage lock failed")?
+        .clone()
+        .ok_or("storage is not initialized")?;
+    let config = configured_groq_client(&storage).await?;
+    let models = request_groq_models(&config).await?;
+    if !models.iter().any(|model| model == config.groq_model()) {
+        return Err(format!(
+            "A chave é válida, mas o modelo “{}” não está disponível na conta.",
+            config.groq_model()
+        ));
+    }
+    Ok(format!(
+        "Conexão validada. O modelo {} está disponível.",
+        config.groq_model()
+    ))
+}
+
+#[tauri::command]
 async fn save_app_settings(
     app: tauri::AppHandle,
     settings: AppSettings,
@@ -2379,6 +2580,11 @@ fn main() {
             remove_skill,
             load_skill_content,
             get_app_settings,
+            get_groq_settings,
+            save_groq_settings,
+            remove_groq_api_key,
+            test_groq_connection,
+            get_groq_models,
             save_app_settings,
             start_voice_listener,
             stop_voice_listener,

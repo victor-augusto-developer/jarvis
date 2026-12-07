@@ -85,7 +85,14 @@ pub async fn respond(
                             skill.chars().take(8000).collect::<String>()
                         ));
                     }
-                    let config = Config::load().context("failed to load Groq configuration")?;
+                    let preferences = crate::config::load_groq_preferences(storage)
+                        .await
+                        .context("failed to load Groq preferences")?;
+                    let config = Config::load_with_settings(
+                        Some(&preferences.model),
+                        preferences.credential_removed,
+                    )
+                    .context("failed to load Groq configuration")?;
                     brain::respond(
                         &config,
                         &history.messages,
